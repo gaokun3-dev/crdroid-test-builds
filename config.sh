@@ -4,7 +4,9 @@
 GK3C_PROJECT=${GK3C_PROJECT:-$(gcloud config get-value project 2>/dev/null || true)}
 GK3C_REGION=${GK3C_REGION:-us-east1}
 GK3C_ZONES=${GK3C_ZONES:-"us-east1-b us-east1-c us-east1-d"}
-GK3C_MACHINE=${GK3C_MACHINE:-c3d-standard-30-lssd}
+# 60 vCPU, 4 local SSDs (1500 GB): fills the default Spot quotas of 64 CPUs and
+# 1500 GB local SSD in us-east1, so only one build VM runs at a time.
+GK3C_MACHINE=${GK3C_MACHINE:-c3d-standard-60-lssd}
 GK3C_IMAGE_FAMILY=${GK3C_IMAGE_FAMILY:-ubuntu-2404-lts-amd64}
 GK3C_IMAGE_PROJECT=${GK3C_IMAGE_PROJECT:-ubuntu-os-cloud}
 GK3C_BOOT_DISK=${GK3C_BOOT_DISK:-50GB}

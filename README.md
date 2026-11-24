@@ -1,6 +1,6 @@
 # 云端构建（GCE）
 
-在Google Cloud上为gaokun3构建crDroid：每次构建临时创建一台`c3d-standard-30-lssd`实例（默认Spot），从干净的源码树构建，产物上传至Cloudflare R2，结束后实例自行删除。目前仅用于我们自己的测试构建，不用于发版。
+在Google Cloud上为gaokun3构建crDroid：每次构建临时创建一台`c3d-standard-60-lssd`实例（60核，默认Spot），从干净的源码树构建，产物上传至Cloudflare R2，结束后实例自行删除。目前仅用于我们自己的测试构建，不用于发版。
 
 > 状态（2026-11-24）：首次完整构建已成功（`gk3b-261123-2019-62862ac`，共178分钟），产物尚未上机测试。
 
@@ -33,7 +33,7 @@ GCS与构建实例同在us-east1，彼此之间的传输不收费。实例使用
 
 1. 在WSL中安装Google Cloud CLI，执行`gcloud auth login`和`gcloud config set project <项目ID>`。
 2. 将结算账号升级为付费账号。免费试用账号最多只能同时运行8个vCPU，且无法申请提高配额。
-3. 在配额页面为us-east1申请C3D CPU与Spot（Preemptible）CPU配额，各32个。
+3. 在配额页面确认us-east1的C3D CPU与Spot（Preemptible）CPU配额各不少于60个、Spot本地SSD配额不少于1500 GB（该机型带4块375 GB本地SSD）。默认配额（64个CPU、1500 GB）恰好够一台实例使用，因此同一时间只能运行一个构建；需要同时运行时须申请提高配额，或用`GK3C_MACHINE=c3d-standard-30-lssd`改用30核机型。
 4. 在Cloudflare开通R2，新建一个私有桶，并创建仅限该桶读写的R2 API令牌（S3兼容的访问密钥）。若桶设置了辖区（如美国），S3终结点须使用该辖区的地址，例如`https://<账户ID>.us.r2.cloudflarestorage.com`；使用默认终结点访问时，R2会返回`AccessDenied`。
 5. 执行：
 
@@ -89,7 +89,7 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，所
 6. `tree`：复制设备树、预置文件和`tools/gk3boot/core`（复制为设备树内的`gk3core/`，供`boot_control`链接`libgk3core`），运行`crdroid-tree-fixes.py`、`setup-libcamera-tree.sh`和Mesa的`regen.sh`。
 7. `kernel`：等待内核编译完成（失败时整个构建失败，不会退回预置的内核），以编出的`vmlinuz.efi`与DTB替换`prebuilt-boot/`中的文件，然后运行`check-set.sh`。
 8. `ccache-restore`：等待ccache取回完成。取回在`disks`之后即在后台开始，与前面的阶段同时进行；缓存不存在或取回失败时从空缓存开始。
-9. `build`：`lunch lineage_gaokun3-cp2a-userdebug`后，在同一次调用中执行`m bacon superimage`。ccache的缓存目录为`/build/ccache`，上限20 GB（一次完整构建约10 GB），与crDroid的默认设置一样不启用direct mode（新增头文件时，direct mode有可能沿用过期的编译结果）。编译结束后，命中率与缓存大小记录在`result.json`中；只要本次新增了缓存条目（构建失败时也是如此），即在后台将缓存上传至临时对象，完成后再替换正式对象，上传失败或超时（1小时）时旧缓存保持不变。
+9. `build`：`lunch lineage_gaokun3-cp2a-userdebug`后，在同一次调用中执行`m bacon superimage`。ccache的缓存目录为`/build/ccache`，上限20 GB（一次完整构建约10 GB），与crDroid的默认设置一样不启用direct mode：direct mode只核对上次编译时实际用到的头文件，发现不了此后新增的头文件，也发现不了只被`__has_include`检测的头文件被删除，可能沿用过期的编译结果。编译结束后，命中率与缓存大小记录在`result.json`中；只要本次新增了缓存条目（构建失败时也是如此），即在后台将缓存上传至临时对象，完成后再替换正式对象，上传失败或超时（1小时）时旧缓存保持不变。
 10. `collect` / `upload`：收集OTA包、`boot.img`、`gaokun3.json`、`build.prop`与仓库清单，上传至R2并生成下载链接。
 
 实例先上报结果，再等待缓存上传结束，然后删除自身。`gk3cloud log -f`会一直跟踪到实例删除，以便看到缓存上传的结果；在此之前启动的下一次构建取回的是旧缓存。
@@ -100,11 +100,20 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，所
 
 ## 费用（估算）
 
-实测耗时（2026-11-23，Spot）：准备阶段约12分钟（其中`.repo`缓存恢复7分钟、增量`repo sync` 4分钟；无缓存时`repo sync`约18分钟），`m bacon superimage`约166分钟，上传约1分钟，共178分钟。
+实测耗时（2026-11-24，Spot，30核的`c3d-standard-30-lssd`，当时`.repo`缓存尚未分片）：
+
+| | ccache为空 | ccache已有缓存 |
+|---|---|---|
+| 准备阶段（`.repo`恢复、`repo sync`等） | 约13分钟 | 约15分钟 |
+| `m bacon superimage` | 158分钟 | 86分钟 |
+| 共计 | 171分钟 | 102分钟 |
+
+无`.repo`缓存时`repo sync`约18分钟。编译期间CPU始终满载；有缓存时，C/C++编译的CPU时间从59降到20核·小时，余下的主要是预处理与Java/Kotlin。改用60核机型后，有缓存的构建预计约60–65分钟，冷构建约100分钟（待实测）；有缓存时的下限主要取决于几条串行的Java/Kotlin编译链（如SystemUI先编Kotlin再经R8，共约13分钟）。
 
 | 项目 | 费用 |
 |---|---|
-| 单次构建（约3小时） | Spot约1–1.5美元，按需约3–4美元 |
+| 实例（`c3d-standard-60-lssd`） | Spot每小时约0.72美元，按需约2.89美元 |
+| 单次构建 | Spot：有缓存约0.8美元，冷构建约1.2美元 |
 | GCS存储（`.repo`缓存约100 GB，ccache不超过20 GB） | 每月约3–4美元 |
 | 出站流量 | 每月200 GiB以内免费 |
 | R2 | 每月10 GB以内免费 |

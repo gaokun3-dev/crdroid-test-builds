@@ -424,7 +424,8 @@ if [ "$USE_CC" = 1 ]; then
     # The same settings crDroid's setup_ccache would make; with CCACHE_EXEC set
     # it leaves them alone. direct_mode stays off as in crDroid: it can reuse a
     # stale object when a newly added header would change what __has_include
-    # or the include path search picks.
+    # or the include path search picks, or when a header that is only probed
+    # with __has_include is removed (both reproduced with ccache 4.12).
     export USE_CCACHE=1 CCACHE_EXEC=$(command -v ccache) CCACHE_DIR=$CCD
     ccache -o compression=true -o direct_mode=false -M "$CCACHE_SIZE" > /dev/null
     ccache -z > /dev/null
