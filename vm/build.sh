@@ -47,7 +47,7 @@ SRC=$W/src                     # crDroid tree
 G=$W/gaokun-android            # checkout of $COMMIT
 ART=$W/artifacts
 OUT=$SRC/out/target/product/gaokun3
-REPO_CACHE=$CACHE/repo/dot-repo.tar.zst
+REPO_CACHE=$CACHE/repo               # sharded .repo cache, see repo-cache.sh
 CACHE_MAX_AGE=$((7 * 86400))   # refresh the .repo cache when older than this
 STATE=/var/log/gk3             # small state files; survives a failed mount
 # ccache for C/C++. With USE_CCACHE and CCACHE_EXEC set, build/make/core/ccache.mk
@@ -56,7 +56,7 @@ STATE=/var/log/gk3             # small state files; survives a failed mount
 # ccache compresses its entries itself.
 CCACHE_OBJ=$CACHE/ccache/ccache.tar
 CCD=$W/ccache
-CCACHE_SIZE=50G
+CCACHE_SIZE=20G   # one full build is about 10 GB
 USE_CC=1; has no-ccache && USE_CC=0
 
 STAGE=boot; STAGE_T=$(date +%s); TIMES=()
@@ -313,19 +313,17 @@ fi
 stage repo-restore
 mkdir -p "$SRC"
 CACHE_REFRESH=1
-if upd=$(gcloud storage objects describe "$REPO_CACHE" --format='value(update_time)' 2>/dev/null) && [ -n "$upd" ]; then
-    age=$(( $(date +%s) - $(date -d "$upd" +%s 2>/dev/null || echo 0) ))
-    echo "repo cache: $REPO_CACHE, age $((age / 3600)) h"
-    [ "$age" -lt "$CACHE_MAX_AGE" ] && CACHE_REFRESH=0
-    if gcloud storage cat "$REPO_CACHE" | zstd -dc | tar -x -C "$SRC"; then
-        CACHE_HIT=1
-    else
-        echo "WARNING: repo cache restore failed; syncing from scratch"
-        rm -rf "$SRC/.repo"; CACHE_REFRESH=1
-    fi
-else
-    echo "repo cache: none, syncing from scratch"
-fi
+rc=0; bash /opt/gk3/repo-cache.sh restore "$REPO_CACHE" "$SRC" "$W" || rc=$?
+case $rc in
+    0)  CACHE_HIT=1
+        kind=$(sed -n 's/^KIND=//p' "$W/repo-cache.state")
+        age=$(sed -n 's/^AGE=//p' "$W/repo-cache.state")
+        # A single-object cache is refreshed at once, which converts it to shards.
+        if [ "$kind" = sharded ] && [ "${age:-0}" -lt "$CACHE_MAX_AGE" ]; then CACHE_REFRESH=0; fi ;;
+    2)  echo "repo cache: none, syncing from scratch" ;;
+    *)  echo "WARNING: repo cache restore failed; syncing from scratch"
+        rm -rf "$SRC/.repo" ;;
+esac
 
 stage repo-sync
 cd "$SRC"
@@ -346,11 +344,11 @@ repo manifest -r -o "$W/crdroid-manifest.xml"
 du -sh .repo | cut -f1 | sed 's/^/.repo size: /'
 
 if [ "$CACHE_REFRESH" = 1 ]; then
-    # Runs during the build at idle priority. A GCS upload only replaces the
-    # object once it completes, so an interrupted upload leaves the old cache.
+    # Runs during the build at idle priority. CURRENT moves to the new set only
+    # once all its shards are uploaded, so an interrupted upload leaves the old cache.
     echo "repo cache: uploading a fresh copy in the background"
-    ( nice -n 19 ionice -c 3 tar -C "$SRC" -cf - .repo \
-        | zstd -q -T6 -3 | gcloud storage cp -q - "$REPO_CACHE" ) > "$W/cache-upload.log" 2>&1 &
+    nice -n 19 ionice -c 3 bash /opt/gk3/repo-cache.sh upload "$REPO_CACHE" "$SRC" "$W" \
+        > "$W/cache-upload.log" 2>&1 &
     CACHE_PID=$!
 fi
 

@@ -86,7 +86,7 @@ cmd_setup() {
     printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30,"matchesPrefix":["src/"]}},{"action":{"type":"Delete"},"condition":{"age":1,"matchesPrefix":["ccache/ccache.tar.part"]}}]}\n' > "$TMP/lc-cache.json"
     gcloud storage buckets update "$B_LOGS" --lifecycle-file "$TMP/lc-logs.json" >/dev/null
     gcloud storage buckets update "$B_CACHE" --lifecycle-file "$TMP/lc-cache.json" >/dev/null
-    # Every build overwrites the caches (ccache up to 50 GB, .repo about 100 GB
+    # Every build overwrites the caches (ccache up to 20 GB, .repo about 100 GB
     # weekly); with soft delete each replaced copy would stay billed for 7 days.
     gcloud storage buckets update "$B_CACHE" --clear-soft-delete >/dev/null
     gcloud storage buckets add-iam-policy-binding "$B_INPUTS" --member "serviceAccount:$SA_EMAIL" \
@@ -257,7 +257,7 @@ PY
         echo '#cloud-config'
         echo 'write_files:'
         local f
-        for f in build.sh build-kernel.sh presign.py check-set.sh; do
+        for f in build.sh build-kernel.sh repo-cache.sh presign.py check-set.sh; do
             printf '  - path: /opt/gk3/%s\n    permissions: "0755"\n    encoding: b64\n    content: %s\n' \
                 "$f" "$(b64 "$HERE/vm/$f")"
         done
@@ -458,8 +458,11 @@ cmd_kill() {
     gcloud compute instances delete "$name" --project "$P" --zone "$zone" --quiet
 }
 
+# bash reads a script while it runs it, and this file may be edited during a
+# long `log -f`: the whole case statement is read before it runs, and every
+# branch exits, so nothing after it is ever read from a changed file.
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
-    setup|inputs|secret|build|log|status|fetch|kill) "cmd_$cmd" "$@" ;;
-    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    setup|inputs|secret|build|log|status|fetch|kill) "cmd_$cmd" "$@"; exit ;;
+    *) sed -n '2,/^# Output is plain ASCII/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

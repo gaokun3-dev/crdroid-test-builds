@@ -21,7 +21,7 @@
 | 位置 | 内容 | 保留 |
 |---|---|---|
 | `gs://<项目>-gk3-inputs` | 预置文件包（`prebuilts/<名称>.tar.zst`，含内核配方`kernel/`），`prebuilts/CURRENT`记录当前使用的包 | 长期 |
-| `gs://<项目>-gk3-cache` | `.repo`缓存（`repo/dot-repo.tar.zst`）；ccache（`ccache/ccache.tar`，上限50 GB）；每次构建的源码包（`src/<提交>.bundle`） | 缓存长期，源码包30天 |
+| `gs://<项目>-gk3-cache` | `.repo`缓存（`repo/<组>/shard-NN.tar.zst`共8个分片，`repo/CURRENT`指向当前的一组）；ccache（`ccache/ccache.tar`，上限20 GB）；每次构建的源码包（`src/<提交>.bundle`） | 缓存长期，源码包30天 |
 | `gs://<项目>-gk3-logs` | 每次构建一个目录（以实例名命名）：`build.log`、`result.json`、`error.log`、`soong.log`、`ninja_log.zst`（ninja每一步的起止时间）、`kernel-logs.tar.zst`（内核构建的日志与最终`.config`），失败时另有`m.log.zst`与`repo-sync.log.zst` | 30天 |
 | R2私有桶 | 产物（`builds/<构建戳>-<提交>/`） | 建议在R2控制台设置14天的生命周期规则 |
 
@@ -85,11 +85,11 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，所
 2. `disks`：将本地SSD组成RAID0，挂载于`/build`。
 3. `gaokun-android`：从源码包检出指定提交。
 4. `inputs`：取回预置文件包并校验sha256。包中有内核配方且未使用`--prebuilt-kernel`时，随即在后台编译内核与DTB（`build-kernel.sh`），与后面的阶段同时进行。
-5. `repo-restore` / `repo-sync`：恢复`.repo`缓存后执行`repo sync`；缓存不存在或超过7天时，在构建期间以最低优先级上传新的缓存。
+5. `repo-restore` / `repo-sync`：并行取回`.repo`缓存的8个分片（每个分片各自下载、解压、解包，超时或失败时重试一次，日志中记录各分片的用时），再执行`repo sync`。缓存不存在、取回失败、超过7天或仍是旧的单个对象（`repo/dot-repo.tar.zst`）时，在构建期间以最低的CPU与I/O优先级上传新的一组分片；全部上传完成后才更新`CURRENT`。被替换的那组与最新的3组始终保留（其他实例此时可能正在取回它们），其余超过7小时的分片组随即删除；单个对象在分片已有过一次刷新后删除。
 6. `tree`：复制设备树、预置文件和`tools/gk3boot/core`（复制为设备树内的`gk3core/`，供`boot_control`链接`libgk3core`），运行`crdroid-tree-fixes.py`、`setup-libcamera-tree.sh`和Mesa的`regen.sh`。
 7. `kernel`：等待内核编译完成（失败时整个构建失败，不会退回预置的内核），以编出的`vmlinuz.efi`与DTB替换`prebuilt-boot/`中的文件，然后运行`check-set.sh`。
 8. `ccache-restore`：等待ccache取回完成。取回在`disks`之后即在后台开始，与前面的阶段同时进行；缓存不存在或取回失败时从空缓存开始。
-9. `build`：`lunch lineage_gaokun3-cp2a-userdebug`后，在同一次调用中执行`m bacon superimage`。ccache的缓存目录为`/build/ccache`，上限50 GB，与crDroid的默认设置一样不启用direct mode（新增头文件时，direct mode有可能沿用过期的编译结果）。编译结束后，命中率与缓存大小记录在`result.json`中；只要本次新增了缓存条目（构建失败时也是如此），即在后台将缓存上传至临时对象，完成后再替换正式对象，上传失败或超时（1小时）时旧缓存保持不变。
+9. `build`：`lunch lineage_gaokun3-cp2a-userdebug`后，在同一次调用中执行`m bacon superimage`。ccache的缓存目录为`/build/ccache`，上限20 GB（一次完整构建约10 GB），与crDroid的默认设置一样不启用direct mode（新增头文件时，direct mode有可能沿用过期的编译结果）。编译结束后，命中率与缓存大小记录在`result.json`中；只要本次新增了缓存条目（构建失败时也是如此），即在后台将缓存上传至临时对象，完成后再替换正式对象，上传失败或超时（1小时）时旧缓存保持不变。
 10. `collect` / `upload`：收集OTA包、`boot.img`、`gaokun3.json`、`build.prop`与仓库清单，上传至R2并生成下载链接。
 
 实例先上报结果，再等待缓存上传结束，然后删除自身。`gk3cloud log -f`会一直跟踪到实例删除，以便看到缓存上传的结果；在此之前启动的下一次构建取回的是旧缓存。
@@ -105,6 +105,6 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，所
 | 项目 | 费用 |
 |---|---|
 | 单次构建（约3小时） | Spot约1–1.5美元，按需约3–4美元 |
-| GCS存储（`.repo`缓存约100 GB，ccache不超过50 GB） | 每月约3–4美元 |
+| GCS存储（`.repo`缓存约100 GB，ccache不超过20 GB） | 每月约3–4美元 |
 | 出站流量 | 每月200 GiB以内免费 |
 | R2 | 每月10 GB以内免费 |

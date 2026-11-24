@@ -9,6 +9,7 @@ GK3C_IMAGE_FAMILY=${GK3C_IMAGE_FAMILY:-ubuntu-2404-lts-amd64}
 GK3C_IMAGE_PROJECT=${GK3C_IMAGE_PROJECT:-ubuntu-os-cloud}
 GK3C_BOOT_DISK=${GK3C_BOOT_DISK:-50GB}
 # Hard upper bound on a VM's lifetime; GCE deletes the VM when it is reached.
+# vm/repo-cache.sh keeps other .repo cache sets for 7 h (KEEP_SECS): keep it above this.
 GK3C_MAX_RUN=${GK3C_MAX_RUN:-6h}
 
 GK3C_SA=${GK3C_SA:-gk3-builder}
