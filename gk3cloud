@@ -10,6 +10,7 @@
 #       --keep-on-fail   keep the VM after a failed build (max-run-duration still applies)
 #       --with-super     also upload super.img.zst
 #       --no-ccache      build without ccache; the cache in GCS is left untouched
+#       --prebuilt-kernel  use the inputs bundle's prebuilt-boot instead of building the kernel
 #       --version STR    set GK3_VERSION (ro.vendor.gaokun3.version)
 #       --inputs NAME    prebuilts bundle name (default: the last one uploaded)
 #       --zone ZONE      try only this zone
@@ -107,8 +108,13 @@ cmd_inputs() {
         || die "$dir does not look like a prebuilts bundle (SHA256SUMS, device/huawei/gaokun3)"
     ( cd "$dir/device/huawei/gaokun3" && sha256sum -c --quiet ../../../SHA256SUMS ) \
         || die "$dir does not match its SHA256SUMS"
+    # kernel/: the recipe build-kernel.sh uses on the VM (optional).
+    if [ -d "$dir/kernel" ]; then
+        ( cd "$dir/kernel" && sha256sum -c --quiet SHA256SUMS ) \
+            || die "$dir/kernel does not match kernel/SHA256SUMS"
+    fi
     say "uploading $name ($(du -sh "$dir" | cut -f1))"
-    local extra=(); [ -f "$dir/SOURCES.md" ] && extra=(SOURCES.md)
+    local extra=(); [ -f "$dir/SOURCES.md" ] && extra+=(SOURCES.md); [ -d "$dir/kernel" ] && extra+=(kernel)
     tar -C "$dir" --owner=0 --group=0 -cf - device SHA256SUMS "${extra[@]}" \
         | zstd -q -T0 -19 | gcloud storage cp -q - "$B_INPUTS/prebuilts/$name.tar.zst"
     echo "$name" | gcloud storage cp -q - "$B_INPUTS/prebuilts/CURRENT"
@@ -181,7 +187,7 @@ b64() { base64 -w0 "$1"; }
 
 cmd_build() {
     need_project
-    local ref=upstream/dev spot=1 keep=0 super=0 ccache=1 version= inputs= zones=$GK3C_ZONES
+    local ref=upstream/dev spot=1 keep=0 super=0 ccache=1 pkernel=0 version= inputs= zones=$GK3C_ZONES
     while [ $# -gt 0 ]; do
         case $1 in
             --ref) ref=${2:?}; shift ;;
@@ -189,6 +195,7 @@ cmd_build() {
             --keep-on-fail) keep=1 ;;
             --with-super) super=1 ;;
             --no-ccache) ccache=0 ;;
+            --prebuilt-kernel) pkernel=1 ;;
             --version) version=${2:?}; shift ;;
             --inputs) inputs=${2:?}; shift ;;
             --zone) zones=${2:?}; shift ;;
@@ -244,12 +251,13 @@ PY
     [ "$super" = 1 ] && flags+=" with-super"
     [ "$spot" = 1 ] && flags+=" spot"
     [ "$ccache" = 0 ] && flags+=" no-ccache"
+    [ "$pkernel" = 1 ] && flags+=" prebuilt-kernel"
 
     {
         echo '#cloud-config'
         echo 'write_files:'
         local f
-        for f in build.sh presign.py check-set.sh; do
+        for f in build.sh build-kernel.sh presign.py check-set.sh; do
             printf '  - path: /opt/gk3/%s\n    permissions: "0755"\n    encoding: b64\n    content: %s\n' \
                 "$f" "$(b64 "$HERE/vm/$f")"
         done
@@ -370,6 +378,20 @@ if c.get("enabled"):
             100 * c["hit_rate"], c["hits"], c["hits"] + c["misses"], c.get("size_gib", 0), src))
     else:
         print("ccache: no compilations recorded (stats missing or zero), %s" % src)
+k = r.get("kernel") or {}
+ks = k.get("source")
+if ks == "built":
+    print("kernel: built %s, vmlinuz.efi %s, config differs from the reference in %s lines%s" % (
+        k.get("release"), (k.get("vmlinuz_sha256") or "?")[:12], k.get("config_diff_lines"),
+        ", %s patches applied with fuzz" % k["patch_fuzz"] if k.get("patch_fuzz") else ""))
+elif ks == "prebuilt":
+    print("kernel: prebuilt from the inputs bundle, vmlinuz.efi %s" % (k.get("vmlinuz_sha256") or "?")[:12])
+elif ks == "failed":
+    print("kernel: build failed (kernel-logs.tar.zst in the logs bucket)")
+elif ks == "building":
+    print("kernel: the run ended before the kernel build was used")
+if r.get("inputs"):
+    print("inputs: %s" % r["inputs"])
 for f in r.get("files") or []:
     print("  %-40s %8.1f MiB" % (f["name"], f["size"] / 2**20))
 ' <<<"$json"

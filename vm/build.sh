@@ -10,11 +10,13 @@
 #   gk3-cache      gs:// bucket for the .repo cache and the ccache
 #   gk3-logs       gs:// bucket for logs and result.json
 #   gk3-r2-secret  Secret Manager secret holding the R2 credentials
-#   gk3-flags      space-separated: keep-on-fail with-super spot no-ccache
+#   gk3-flags      space-separated: keep-on-fail with-super spot no-ccache prebuilt-kernel
 #   gk3-version    optional GK3_VERSION (ro.vendor.gaokun3.version)
 #
 # The recipe follows gaokun-android docs/BUILDING.zh-CN.md, plus the Mesa
-# regeneration from docs/dev/mesa-a17.md. Output is plain ASCII.
+# regeneration from docs/dev/mesa-a17.md. The kernel and DTB are built here
+# from the same gaokun-android commit (build-kernel.sh, recipe in kernel/ of
+# the inputs bundle) unless prebuilt-kernel is set. Output is plain ASCII.
 
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
@@ -60,6 +62,7 @@ USE_CC=1; has no-ccache && USE_CC=0
 STAGE=boot; STAGE_T=$(date +%s); TIMES=()
 STATUS=failed; RC=1; DONE=0; CACHE_HIT=0; CACHE_PID=; PUSH_PID=
 CC_SRC=empty; CC_RESTORE_PID=; CC_PID=; CC_T0=   # CC_SRC: empty restoring restored failed
+KMODE=; KERNEL_PID=; K_REL=; K_VSHA=; K_DSHA=; K_DIFF=; K_FUZZ=   # KMODE: prebuilt building built failed
 BUILD_UTC=; PREFIX=
 mkdir -p "$STATE"
 
@@ -77,7 +80,9 @@ write_result() {
     GK3_NAME=$NAME GK3_ZONE=$ZONE GK3_MACHINE=$MACHINE GK3_COMMIT=$COMMIT \
     GK3_FLAGS=$FLAGS GK3_STATUS=$STATUS GK3_RC=$RC GK3_FAILED_STAGE=$1 \
     GK3_CACHE_HIT=$CACHE_HIT GK3_BUILD_UTC=$BUILD_UTC GK3_PREFIX=$PREFIX \
-    GK3_CCACHE=$USE_CC GK3_CC_SRC=$CC_SRC \
+    GK3_CCACHE=$USE_CC GK3_CC_SRC=$CC_SRC GK3_KMODE=$KMODE GK3_K_REL=$K_REL \
+    GK3_K_VSHA=$K_VSHA GK3_K_DSHA=$K_DSHA GK3_K_DIFF=$K_DIFF GK3_K_FUZZ=$K_FUZZ \
+    GK3_INPUTS=$(basename "$INPUTS" .tar.zst) \
     GK3_STATE=$STATE python3 -I - > "$STATE/result.json" <<'PY'
 import json, os
 e = os.environ
@@ -108,6 +113,10 @@ if os.path.exists(p):
               hit_rate=round(hits / (hits + miss), 4) if hits + miss else None,
               size_gib=round(s.get("cache_size_kibibyte", 0) / 2**20, 2),
               files=s.get("files_in_cache", 0))
+kern = {"source": e["GK3_KMODE"] or None, "release": e["GK3_K_REL"] or None,
+        "vmlinuz_sha256": e["GK3_K_VSHA"] or None, "dtb_sha256": e["GK3_K_DSHA"] or None,
+        "config_diff_lines": int(e["GK3_K_DIFF"]) if e["GK3_K_DIFF"].isdigit() else None,
+        "patch_fuzz": int(e["GK3_K_FUZZ"]) if e["GK3_K_FUZZ"].isdigit() else None}
 print(json.dumps({
     "name": e["GK3_NAME"], "zone": e["GK3_ZONE"], "machine": e["GK3_MACHINE"],
     "commit": e["GK3_COMMIT"], "flags": e["GK3_FLAGS"].split(),
@@ -115,7 +124,8 @@ print(json.dumps({
     "failed_stage": e["GK3_FAILED_STAGE"] if e["GK3_STATUS"] != "ok" else None,
     "repo_cache_hit": e["GK3_CACHE_HIT"] == "1",
     "build_utc": e["GK3_BUILD_UTC"] or None, "r2_prefix": e["GK3_PREFIX"] or None,
-    "ccache": cc, "timings": timings, "files": files,
+    "inputs": e["GK3_INPUTS"] or None, "ccache": cc, "kernel": kern,
+    "timings": timings, "files": files,
 }, indent=1))
 PY
 }
@@ -143,6 +153,20 @@ finish() {
     # Start and end time of every ninja step: shows where the build time goes.
     [ -f "$SRC/out/.ninja_log" ] && zstd -q -f -T0 "$SRC/out/.ninja_log" -o "$W/ninja_log.zst" \
         && gcloud storage cp -q "$W/ninja_log.zst" "$LOGS/ninja_log.zst"
+    # The kernel build's own logs and its final .config. A kernel job still
+    # running (another stage failed) is stopped first; it has its own process
+    # group (setsid).
+    # KMODE stays "building" only until the job has been waited for, so the
+    # PID cannot have been reused by then.
+    if [ "$KMODE" = building ] && kill -0 "$KERNEL_PID" 2>/dev/null; then
+        kill -- -"$KERNEL_PID" 2>/dev/null; sleep 2
+    fi
+    if [ -d "$W/kernel" ]; then
+        ( cd "$W" && tar -cf "$W/kernel-logs.tar" kernel.log $(ls kernel/*.log kernel/config-diff.txt kernel/kernel-config.txt 2>/dev/null) )
+        # tar exits 1 when a file changed while it was read; the archive is still usable.
+        [ $? -le 1 ] && zstd -q -f -T0 "$W/kernel-logs.tar" -o "$W/kernel-logs.tar.zst" \
+            && gcloud storage cp -q "$W/kernel-logs.tar.zst" "$LOGS/kernel-logs.tar.zst"
+    fi
     if [ "$STATUS" != ok ]; then
         for f in "$W/m.log" "$W/repo-sync.log"; do
             [ -f "$f" ] && zstd -q -f -T0 "$f" -o "$f.zst" \
@@ -269,6 +293,23 @@ gcloud storage cat "$INPUTS" | zstd -dc | tar -x -C "$W/inputs"
     || die "prebuilts bundle does not match its SHA256SUMS"
 echo "prebuilts: $(basename "$INPUTS"), $(wc -l < "$W/inputs/SHA256SUMS") files verified"
 
+# The kernel needs only the checkout and the inputs: build it behind the source
+# and tree stages, and wait for it in the kernel stage right before the build.
+if has prebuilt-kernel; then
+    KMODE=prebuilt
+    echo "kernel: using prebuilt-boot from the inputs bundle (prebuilt-kernel)"
+elif [ -f "$W/inputs/kernel/recipe.env" ]; then
+    ( cd "$W/inputs/kernel" && sha256sum -c --quiet SHA256SUMS ) \
+        || die "kernel recipe does not match kernel/SHA256SUMS"
+    KMODE=building
+    echo "kernel: building in the background (kernel.log)"
+    setsid nice -n 5 bash /opt/gk3/build-kernel.sh "$W/inputs/kernel" "$G" "$W/kernel" > "$W/kernel.log" 2>&1 &
+    KERNEL_PID=$!
+else
+    KMODE=prebuilt
+    echo "WARNING: the inputs bundle has no kernel recipe; using its prebuilt-boot"
+fi
+
 stage repo-restore
 mkdir -p "$SRC"
 CACHE_REFRESH=1
@@ -323,7 +364,6 @@ cp -a "$W/inputs/device/huawei/gaokun3/." device/huawei/gaokun3/
 # boot_control links libgk3core, whose sources live outside the device tree
 # (sync-device-tree.sh step 2c; tools/gk3boot/core/Android.bp).
 cp -a "$G/tools/gk3boot/core" device/huawei/gaokun3/gk3core
-bash /opt/gk3/check-set.sh "$SRC/device/huawei/gaokun3" "$G" || die "prebuilts check failed"
 python3 "$G/scripts/crdroid-tree-fixes.py" "$SRC" || die "crdroid-tree-fixes.py failed"
 
 LC_PIN=$(sed -n 's/^PIN=\([0-9a-f]\{40\}\).*/\1/p' "$G/scripts/camera/setup-libcamera-tree.sh")
@@ -335,6 +375,35 @@ bash "$G/scripts/camera/setup-libcamera-tree.sh" "$SRC" "$W/libcamera" \
     || die "setup-libcamera-tree.sh failed"
 bash "$G/scripts/mesa-a17/regen.sh" "$SRC/external/mesa3d" --allow-crdroid-tree --tree "$SRC" \
     || die "mesa regen.sh failed"
+
+# ---------------------------------------------------------------- kernel
+# Waited for only now: nothing above needs it.
+stage kernel
+if [ -n "$KERNEL_PID" ]; then
+    T0=$(date +%s)
+    if ! wait "$KERNEL_PID"; then
+        KMODE=failed
+        tail -n 40 "$W/kernel.log"
+        die "kernel build failed (kernel-logs.tar.zst)"
+    fi
+    KMODE=built
+    grep -a -E '^(== |config differs|[<>] CONFIG_|patch queue|WARNING|  [^ ]+\.patch$|compiler warnings|ReSukiSU |KERNEL_)' "$W/kernel.log"
+    echo "kernel: waited $(( $(date +%s) - T0 )) s"
+    K_REL=$(sed -n 's/^KERNEL_RELEASE=//p' "$W/kernel.log")
+    K_DIFF=$(sed -n 's/^KERNEL_CONFIG_DIFF=//p' "$W/kernel.log")
+    K_FUZZ=$(sed -n 's/^KERNEL_PATCH_FUZZ=//p' "$W/kernel.log")
+fi
+PB=$SRC/device/huawei/gaokun3/prebuilt-boot
+DTBS=("$PB"/dtb/*.dtb)
+[ "${#DTBS[@]}" -eq 1 ] && [ -f "${DTBS[0]}" ] || die "expected exactly one DTB in $PB/dtb"
+if [ "$KMODE" = built ]; then
+    cp "$W/kernel/vmlinuz.efi" "$PB/vmlinuz.efi"
+    cp "$W/kernel/gaokun3.dtb" "${DTBS[0]}"
+fi
+K_VSHA=$(sha256sum "$PB/vmlinuz.efi" | cut -d' ' -f1)
+K_DSHA=$(sha256sum "${DTBS[0]}" | cut -d' ' -f1)
+echo "kernel ($KMODE): vmlinuz.efi $K_VSHA, $(basename "${DTBS[0]}") $K_DSHA"
+bash /opt/gk3/check-set.sh "$SRC/device/huawei/gaokun3" "$G" || die "prebuilts check failed"
 
 # ---------------------------------------------------------------- ccache
 if [ -n "$CC_RESTORE_PID" ]; then

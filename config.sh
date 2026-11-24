@@ -18,6 +18,6 @@ GK3C_SECRET=${GK3C_SECRET:-gk3-r2}
 # gaokun-android checkout used to resolve --ref and to cut the source bundle.
 GK3C_REPO=${GK3C_REPO:-$WS/gaokun-android}
 # Prebuilts bundle uploaded by `gk3cloud inputs` when no directory is given.
-GK3C_INPUTS_DIR=${GK3C_INPUTS_DIR:-$WS/build/prebuilts-20261124}
+GK3C_INPUTS_DIR=${GK3C_INPUTS_DIR:-$WS/build/prebuilts-20261125}
 # Where `gk3cloud fetch` puts artifacts (build/ is git-ignored).
 GK3C_FETCH_DIR=${GK3C_FETCH_DIR:-$WS/build/cloud}
