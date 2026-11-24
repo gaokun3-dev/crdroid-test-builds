@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Copied from experiments/prebuilts-20261124/check-set.sh (2026-11-24): the
+# assertions of gaokun-android scripts/sync-device-tree.sh, run against a staged
+# device/huawei/gaokun3 tree. build.sh runs it before the build.
+# Local version of the assertions in scripts/sync-device-tree.sh (steps 2a, 2e, 3, 3a-3c),
+# run against a staged device/huawei/gaokun3 tree instead of the build machine.
+#   bash check-set.sh <staged device/huawei/gaokun3> <gaokun-android repo>
+set -uo pipefail
+D=${1:?}; G=${2:?}; bad=0
+ok() { echo "OK   $*"; }; no() { echo "FAIL $*"; bad=1; }
+s() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+cd "$D"
+fw=$(find firmware -type f ! -name README.md ! -name fingerpr.mbn ! -name gaokun3-goodix-cfg.bin | wc -l)
+hx=$(find hexagonrpcd-root -type f ! -name README.md | wc -l)
+dtb=$(ls prebuilt-boot/dtb/*.dtb 2>/dev/null | wc -l)
+[ "$fw" -eq 18 ] && [ "$hx" -eq 34 ] && [ "$dtb" -eq 1 ] && [ -f prebuilt-boot/vmlinuz.efi ] \
+  && ok "firmware=$fw hexagonrpcd=$hx dtb=$dtb vmlinuz.efi" || no "firmware=$fw hexagonrpcd=$hx dtb=$dtb"
+# every PRODUCT_COPY_FILES source in device.mk / fingerprint.mk under the ignored dirs exists
+miss=$(grep -ohE '\$\((LOCAL_PATH|GAOKUN3_DENOISE)\)/(firmware|hexagonrpcd-root|prebuilt-boot|denoise/prebuilt)/[^: ]+' "$G/device/huawei/gaokun3/device.mk" \
+  | sed -E 's#\$\(LOCAL_PATH\)/##; s#\$\(GAOKUN3_DENOISE\)/#denoise/#' | grep -v "[*]" | sort -u | while read -r p; do [ -e "$p" ] || echo "$p"; done)
+[ -z "$miss" ] && ok "all PRODUCT_COPY_FILES sources in device.mk exist" || no "missing: $miss"
+[ "$(s firmware/fingerpr.mbn)" = b081543c7b6ae4360969007836747601e8c48ec48a8335a5479e45ec0e34355a ] && ok "fingerpr.mbn" || no "fingerpr.mbn"
+[ "$(s firmware/gaokun3-goodix-cfg.bin)" = 273537378e759cc19b829c6c5a3b5226da603b55f96be6bcdf9a2e66c6c26725 ] && ok "gaokun3-goodix-cfg.bin" || no "goodix cfg"
+python3 -I "$G/scripts/extract-kconfig.py" prebuilt-boot/vmlinuz.efi | grep -x 'CONFIG_GAOKUN3_FPCMD=y' >/dev/null && ok "kernel has CONFIG_GAOKUN3_FPCMD=y" || no "kernel lacks GAOKUN3_FPCMD"
+out=$(python3 -I "$G/scripts/wifi/ath11k-board-alias.py" firmware/ath11k/WCN6855/hw2.0/board-2.bin 2>&1) && ok "board-2.bin: $out" || no "board-2.bin: $out"
+[ "$(s effects/prebuilt/lib64/soundfx/libhw_histen_processing.so)" = 338b774e70feeccd7718f9d2f25c5bfddf8254ddd2623fa25a778ffcaaf38a2e ] && ok "Histen engine" || no "Histen"
+[ "$(s micarray/prebuilt/hdrec_bf_data.bin)" = 34a5fb58b694703c1db7b70f01b2cc56fc5283109ca9d3be4b8d6207a77e1654 ] && ok "micarray weights" || no "micarray"
+[ "$(s firmware/qcom/sc8280xp/HUAWEI/gaokun3/audioreach-tplg.bin)" = 8f5f040b181eab482576b8c48c2bd5d55d8c9b4dfc364bc7f067fc07e3e10765 ] && ok "topology allows four channels" || no "topology"
+python3 -I "$G/scripts/fetch-denoise-blobs.py" --check "$D/denoise/prebuilt" >/dev/null 2>&1 && ok "denoise/prebuilt verified" || no "denoise/prebuilt"
+[ "$(s prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk)" = "$(cut -d' ' -f1 "$G/device/huawei/gaokun3/prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk.sha256")" ] && ok "fcitx5 APK" || no "fcitx5"
+v=$(head -1 prebuilt-gk3boot/version | tr -d '\r\n'); e=$(LC_ALL=C grep -ao "gk3boot-[A-Za-z0-9._+-]*" prebuilt-gk3boot/gk3boot.efi | sort -u | tr '\n' ' ')
+[ "$e" = "gk3boot-$v " ] && ok "gk3boot.efi version $v matches the embedded string" || no "gk3boot version '$v' vs '$e'"
+case "$v" in *.dirty*) no "gk3boot version is .dirty";; esac
+fb=prebuilt-gk3boot/fastboot.img
+[ "$(head -c2 $fb | od -An -tx1 | tr -d ' \n')" = 1f8b ] && gzip -t $fb && [ "$(stat -c %s $fb)" -le 4194304 ] && ok "fastboot.img gzip, $(stat -c %s $fb) bytes" || no "fastboot.img"
+for x in $(find . -name '._*' -o -name .DS_Store); do no "junk file $x"; done
+exit $bad

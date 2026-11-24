@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+# Local driver for the GCE build pipeline (see cloud/README.md).
+#
+#   gk3cloud setup                one-time project setup; safe to run again
+#   gk3cloud inputs [DIR]         upload a prebuilts bundle (default: $GK3C_INPUTS_DIR)
+#   gk3cloud secret [--no-test]   test the R2 credentials, then store them in Secret Manager
+#   gk3cloud build [options]      start one build VM
+#       --ref REF        gaokun-android commit-ish to build (default: upstream/dev)
+#       --on-demand      standard VM instead of Spot
+#       --keep-on-fail   keep the VM after a failed build (max-run-duration still applies)
+#       --with-super     also upload super.img.zst
+#       --no-ccache      build without ccache; the cache in GCS is left untouched
+#       --version STR    set GK3_VERSION (ro.vendor.gaokun3.version)
+#       --inputs NAME    prebuilts bundle name (default: the last one uploaded)
+#       --zone ZONE      try only this zone
+#   gk3cloud log NAME [-f]        show the build log; -f follows until the run ends
+#   gk3cloud status               build VMs and the last results
+#   gk3cloud fetch NAME [DIR]     download and verify a build's artifacts
+#   gk3cloud kill NAME            delete a build VM
+#
+# Output is plain ASCII.
+
+set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+WS=$(cd "$HERE/.." && pwd)
+# shellcheck source=config.sh
+. "$HERE/config.sh"
+
+die() { echo "error: $*" >&2; exit 1; }
+say() { echo "== $*"; }
+
+need_project() {
+    command -v gcloud >/dev/null || die "gcloud is not installed"
+    [ -n "$GK3C_PROJECT" ] || die "no project: run 'gcloud config set project <id>' or set GK3C_PROJECT"
+    P=$GK3C_PROJECT
+    SA_EMAIL=$GK3C_SA@$P.iam.gserviceaccount.com
+    B_INPUTS=gs://$P-gk3-inputs
+    B_CACHE=gs://$P-gk3-cache
+    B_LOGS=gs://$P-gk3-logs
+}
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+# ------------------------------------------------------------------ setup
+cmd_setup() {
+    need_project
+    say "enabling APIs"
+    gcloud services enable compute.googleapis.com iam.googleapis.com \
+        secretmanager.googleapis.com storage.googleapis.com --project "$P"
+
+    say "service account $SA_EMAIL"
+    gcloud iam service-accounts describe "$SA_EMAIL" --project "$P" >/dev/null 2>&1 \
+        || gcloud iam service-accounts create "$GK3C_SA" --project "$P" \
+               --display-name "gk3 build VM"
+
+    # The VM deletes itself at the end of a run. This role allows only that,
+    # so a build step cannot create machines with the VM's credentials.
+    say "role $GK3C_ROLE"
+    local perms=compute.instances.get,compute.instances.delete,compute.disks.delete,compute.zoneOperations.get
+    if gcloud iam roles describe "$GK3C_ROLE" --project "$P" >/dev/null 2>&1; then
+        gcloud iam roles update "$GK3C_ROLE" --project "$P" --permissions "$perms" --quiet >/dev/null
+    else
+        gcloud iam roles create "$GK3C_ROLE" --project "$P" --title "gk3 build VM self-delete" \
+            --permissions "$perms" --stage GA >/dev/null
+    fi
+    local i
+    for i in 1 2 3 4 5 6; do   # a new service account takes a moment to become visible to IAM
+        gcloud projects add-iam-policy-binding "$P" --member "serviceAccount:$SA_EMAIL" \
+            --role "projects/$P/roles/$GK3C_ROLE" --condition None --quiet >/dev/null && break
+        [ "$i" = 6 ] && die "cannot bind $GK3C_ROLE to $SA_EMAIL"
+        sleep 10
+    done
+
+    local b
+    for b in "$B_INPUTS" "$B_CACHE" "$B_LOGS"; do
+        say "bucket $b"
+        gcloud storage buckets describe "$b" >/dev/null 2>&1 \
+            || gcloud storage buckets create "$b" --project "$P" --location "$GK3C_REGION" \
+                   --default-storage-class STANDARD --uniform-bucket-level-access \
+                   --public-access-prevention
+    done
+    printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}\n' > "$TMP/lc-logs.json"
+    # A failed ccache upload can leave ccache.tar.part behind; a good one is moved away at once.
+    printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30,"matchesPrefix":["src/"]}},{"action":{"type":"Delete"},"condition":{"age":1,"matchesPrefix":["ccache/ccache.tar.part"]}}]}\n' > "$TMP/lc-cache.json"
+    gcloud storage buckets update "$B_LOGS" --lifecycle-file "$TMP/lc-logs.json" >/dev/null
+    gcloud storage buckets update "$B_CACHE" --lifecycle-file "$TMP/lc-cache.json" >/dev/null
+    # Every build overwrites the caches (ccache up to 50 GB, .repo about 100 GB
+    # weekly); with soft delete each replaced copy would stay billed for 7 days.
+    gcloud storage buckets update "$B_CACHE" --clear-soft-delete >/dev/null
+    gcloud storage buckets add-iam-policy-binding "$B_INPUTS" --member "serviceAccount:$SA_EMAIL" \
+        --role roles/storage.objectViewer >/dev/null
+    for b in "$B_CACHE" "$B_LOGS"; do
+        gcloud storage buckets add-iam-policy-binding "$b" --member "serviceAccount:$SA_EMAIL" \
+            --role roles/storage.objectAdmin >/dev/null
+    done
+    say "setup done; next: gk3cloud inputs, gk3cloud secret"
+}
+
+# ------------------------------------------------------------------ inputs
+cmd_inputs() {
+    need_project
+    local dir=${1:-$GK3C_INPUTS_DIR} name
+    dir=$(cd "$dir" && pwd)
+    name=$(basename "$dir")
+    [ -f "$dir/SHA256SUMS" ] && [ -d "$dir/device/huawei/gaokun3" ] \
+        || die "$dir does not look like a prebuilts bundle (SHA256SUMS, device/huawei/gaokun3)"
+    ( cd "$dir/device/huawei/gaokun3" && sha256sum -c --quiet ../../../SHA256SUMS ) \
+        || die "$dir does not match its SHA256SUMS"
+    say "uploading $name ($(du -sh "$dir" | cut -f1))"
+    local extra=(); [ -f "$dir/SOURCES.md" ] && extra=(SOURCES.md)
+    tar -C "$dir" --owner=0 --group=0 -cf - device SHA256SUMS "${extra[@]}" \
+        | zstd -q -T0 -19 | gcloud storage cp -q - "$B_INPUTS/prebuilts/$name.tar.zst"
+    echo "$name" | gcloud storage cp -q - "$B_INPUTS/prebuilts/CURRENT"
+    say "done; builds now use $name"
+}
+
+# ------------------------------------------------------------------ secret
+# Does what a build VM does with the credentials: upload an object, download
+# it through a presigned URL, delete it.
+r2_probe() {
+    local up=$GK3C_REPO/scripts/r2-upload.py key url
+    key=gk3cloud-probe/$(date -u +%Y%m%dT%H%M%SZ)-$$
+    mkdir -p "$TMP/probe"
+    printf 'gk3cloud credential test\n' > "$TMP/probe/probe.txt"
+    export R2_ENDPOINT=$1 R2_BUCKET=$2 R2_ACCESS_KEY_ID=$3 R2_SECRET_ACCESS_KEY=$4
+    say "testing the credentials against bucket $2 (upload, presigned download, delete)"
+    python3 -I "$up" "$2" "$TMP/probe/probe.txt" "$key/probe.txt" text/plain \
+        || die "upload failed: check the keys, the bucket name, that the token may write to it, and that a bucket with a jurisdiction uses that jurisdiction's endpoint (or skip this test with: secret --no-test)"
+    url=$(python3 -I "$HERE/vm/presign.py" "$key" "$TMP/probe" \
+          | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[0]["url"])')
+    local code
+    code=$(curl -sS --retry 3 -o "$TMP/probe.got" -w '%{http_code}' "$url") || code=000
+    if [ "$code" != 200 ] || ! cmp -s "$TMP/probe.got" "$TMP/probe/probe.txt"; then
+        echo "presigned GET: HTTP $code $(head -c 400 "$TMP/probe.got" 2>/dev/null)" >&2
+        python3 -I "$up" --delete "$2" "$key/probe.txt" >/dev/null
+        die "upload worked, but the download through a presigned URL failed"
+    fi
+    python3 -I "$up" --delete "$2" "$key/probe.txt" >/dev/null \
+        || echo "warning: could not delete the test object $key/probe.txt" >&2
+    unset R2_ENDPOINT R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+    say "credentials work"
+}
+
+cmd_secret() {
+    need_project
+    local ep bk ak sk
+    # Buckets created with a jurisdiction (us, eu, fedramp) answer only on
+    # https://<account-id>.<jurisdiction>.r2.cloudflarestorage.com.
+    read -rp "R2 S3 endpoint (https://<account-id>[.<jurisdiction>].r2.cloudflarestorage.com): " ep
+    read -rp "R2 bucket: " bk
+    read -rp "R2 access key ID: " ak
+    read -rsp "R2 secret access key: " sk; echo
+    ep=${ep//[[:space:]]/}; bk=${bk//[[:space:]]/}; ak=${ak//[[:space:]]/}; sk=${sk//[[:space:]]/}
+    [ -n "$ep" ] && [ -n "$bk" ] && [ -n "$ak" ] && [ -n "$sk" ] || die "all four values are required"
+    # The dashboard shows the S3 API URL with /<bucket> appended; r2-upload.py wants the bare host.
+    ep=${ep%/}; ep=${ep%/"$bk"}
+    [[ $ep =~ ^https://[^/]+$ ]] || die "endpoint must be https://<account-id>.r2.cloudflarestorage.com, without a path"
+    say "access key ID: ${#ak} characters, ending in ${ak: -4}; secret access key: ${#sk} characters"
+    [[ $ak =~ ^[0-9a-f]{32}$ && $sk =~ ^[0-9a-f]{64}$ ]] \
+        || echo "warning: R2 keys are normally 32 and 64 lowercase hex characters" >&2
+    if [ "${1:-}" != --no-test ]; then
+        r2_probe "$ep" "$bk" "$ak" "$sk"
+    fi
+    printf 'R2_ENDPOINT=%q\nR2_BUCKET=%q\nR2_ACCESS_KEY_ID=%q\nR2_SECRET_ACCESS_KEY=%q\n' \
+        "$ep" "$bk" "$ak" "$sk" > "$TMP/r2.env"
+    if gcloud secrets describe "$GK3C_SECRET" --project "$P" >/dev/null 2>&1; then
+        gcloud secrets versions add "$GK3C_SECRET" --project "$P" --data-file "$TMP/r2.env" >/dev/null
+    else
+        gcloud secrets create "$GK3C_SECRET" --project "$P" --replication-policy user-managed \
+            --locations "$GK3C_REGION" --data-file "$TMP/r2.env" >/dev/null
+    fi
+    rm -f "$TMP/r2.env"
+    gcloud secrets add-iam-policy-binding "$GK3C_SECRET" --project "$P" \
+        --member "serviceAccount:$SA_EMAIL" --role roles/secretmanager.secretAccessor >/dev/null
+    say "stored in secret $GK3C_SECRET"
+}
+
+# ------------------------------------------------------------------ build
+b64() { base64 -w0 "$1"; }
+
+cmd_build() {
+    need_project
+    local ref=upstream/dev spot=1 keep=0 super=0 ccache=1 version= inputs= zones=$GK3C_ZONES
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --ref) ref=${2:?}; shift ;;
+            --on-demand) spot=0 ;;
+            --keep-on-fail) keep=1 ;;
+            --with-super) super=1 ;;
+            --no-ccache) ccache=0 ;;
+            --version) version=${2:?}; shift ;;
+            --inputs) inputs=${2:?}; shift ;;
+            --zone) zones=${2:?}; shift ;;
+            *) die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    [[ -z $version || $version =~ ^[A-Za-z0-9._+-]+$ ]] || die "--version: only [A-Za-z0-9._+-]"
+
+    local sha
+    sha=$(git -C "$GK3C_REPO" rev-parse --verify --quiet "$ref^{commit}") || die "unknown ref: $ref"
+    say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha")"
+
+    # Same check as sync-device-tree.sh step 0: a broken XML in the device tree
+    # only fails minutes into a full build, so catch it before starting a VM.
+    mkdir -p "$TMP/dt"
+    git -C "$GK3C_REPO" archive "$sha" device/huawei/gaokun3 | tar -x -C "$TMP/dt"
+    python3 -I - "$TMP/dt/device/huawei/gaokun3" <<'PY' || die "the device tree has XML files that do not parse"
+import sys, pathlib, xml.etree.ElementTree as ET
+root = pathlib.Path(sys.argv[1]); bad = 0
+for p in sorted(root.rglob("*.xml")):
+    if any(part in ("firmware", "hexagonrpcd-root", "prebuilt-boot") for part in p.parts):
+        continue
+    try:
+        ET.parse(p)
+    except ET.ParseError as e:
+        print("  bad XML: %s: %s" % (p.relative_to(root), e)); bad += 1
+sys.exit(1 if bad else 0)
+PY
+
+    if [ -z "$inputs" ]; then
+        inputs=$(gcloud storage cat "$B_INPUTS/prebuilts/CURRENT" 2>/dev/null | tr -d '\n') \
+            || die "no prebuilts uploaded yet: run gk3cloud inputs"
+    fi
+    gcloud storage ls "$B_INPUTS/prebuilts/$inputs.tar.zst" >/dev/null 2>&1 \
+        || die "prebuilts bundle $inputs not found in $B_INPUTS"
+    gcloud secrets describe "$GK3C_SECRET" --project "$P" >/dev/null 2>&1 \
+        || die "secret $GK3C_SECRET is missing: run gk3cloud secret"
+
+    # Ship the exact commit as a git bundle, so unpushed branches build too.
+    local bundle=$B_CACHE/src/$sha.bundle tref=refs/gk3cloud/build-$$
+    if ! gcloud storage ls "$bundle" >/dev/null 2>&1; then
+        git -C "$GK3C_REPO" update-ref "$tref" "$sha"
+        git -C "$GK3C_REPO" bundle create "$TMP/src.bundle" "$tref" 2>/dev/null \
+            || { git -C "$GK3C_REPO" update-ref -d "$tref"; die "git bundle failed"; }
+        git -C "$GK3C_REPO" update-ref -d "$tref"
+        say "uploading source bundle ($(du -h "$TMP/src.bundle" | cut -f1))"
+        gcloud storage cp -q "$TMP/src.bundle" "$bundle"
+    fi
+
+    local flags=""
+    [ "$keep" = 1 ] && flags+=" keep-on-fail"
+    [ "$super" = 1 ] && flags+=" with-super"
+    [ "$spot" = 1 ] && flags+=" spot"
+    [ "$ccache" = 0 ] && flags+=" no-ccache"
+
+    {
+        echo '#cloud-config'
+        echo 'write_files:'
+        local f
+        for f in build.sh presign.py check-set.sh; do
+            printf '  - path: /opt/gk3/%s\n    permissions: "0755"\n    encoding: b64\n    content: %s\n' \
+                "$f" "$(b64 "$HERE/vm/$f")"
+        done
+        echo 'runcmd:'
+        echo '  - [systemd-run, --unit=gk3-build, --collect, /bin/bash, /opt/gk3/build.sh]'
+    } > "$TMP/user-data"
+
+    local name meta
+    name=gk3b-$(date -u +%y%m%d-%H%M)-${sha:0:7}
+    meta="^;^gk3-commit=$sha;gk3-bundle=$bundle;gk3-inputs=$B_INPUTS/prebuilts/$inputs.tar.zst"
+    meta+=";gk3-cache=$B_CACHE;gk3-logs=$B_LOGS;gk3-r2-secret=$GK3C_SECRET;gk3-flags=${flags# }"
+    [ -n "$version" ] && meta+=";gk3-version=$version"
+    # --max-run-duration may still be beta-only in older gcloud releases.
+    local create=(gcloud compute instances create)
+    gcloud compute instances create --help 2>/dev/null | grep -q -- --max-run-duration \
+        || create=(gcloud beta compute instances create)
+    local args=(
+        --project "$P" --machine-type "$GK3C_MACHINE"
+        --image-family "$GK3C_IMAGE_FAMILY" --image-project "$GK3C_IMAGE_PROJECT"
+        --boot-disk-size "$GK3C_BOOT_DISK" --boot-disk-type pd-balanced
+        --network-tier STANDARD
+        --service-account "$SA_EMAIL" --scopes cloud-platform
+        --max-run-duration "$GK3C_MAX_RUN" --instance-termination-action DELETE
+        --labels "gk3=build,commit=${sha:0:12}"
+        --metadata-from-file "user-data=$TMP/user-data,shutdown-script=$HERE/vm/shutdown.sh"
+        --metadata "$meta"
+    )
+    [ "$spot" = 1 ] && args+=(--provisioning-model SPOT)
+
+    local z out started=
+    for z in $zones; do
+        say "creating $name in $z ($GK3C_MACHINE, $([ "$spot" = 1 ] && echo Spot || echo on-demand))"
+        if out=$("${create[@]}" "$name" --zone "$z" "${args[@]}" 2>&1); then
+            started=$z; break
+        fi
+        echo "$out" >&2
+        if grep -qiE 'RESOURCE_POOL_EXHAUSTED|STOCKOUT|does not have enough resources|not available in|not supported in zone' <<<"$out"; then
+            continue
+        fi
+        die "instance creation failed"
+    done
+    [ -n "$started" ] || die "no zone in [$zones] can provide $GK3C_MACHINE right now"
+    say "started $name in $started"
+    echo "   follow:  $0 log $name -f"
+    echo "   fetch:   $0 fetch $name"
+}
+
+# ------------------------------------------------------------------ log / status
+cmd_log() {
+    need_project
+    local name=${1:?usage: gk3cloud log NAME [-f]} follow=${2:-} url seen=0 n loops=0 gone=0
+    url=$B_LOGS/$name/build.log
+    if [ "$follow" != -f ]; then
+        gcloud storage cat "$url" 2>/dev/null | tail -n "${LINES_SHOWN:-60}" || echo "(no log yet)"
+        show_result "$name"
+        return
+    fi
+    while :; do
+        # Every 5 minutes: a VM that is gone without a result.json would
+        # otherwise keep this loop waiting forever.
+        if [ $((loops++ % 5)) = 4 ]; then
+            if [ -z "$(gcloud compute instances list --project "$P" --filter "name=$name" --format 'value(name)' 2>/dev/null)" ]; then
+                gone=$((gone + 1))
+                [ "$gone" -ge 2 ] && ! gcloud storage ls "$B_LOGS/$name/result.json" >/dev/null 2>&1 \
+                    && die "VM $name is gone and left no result.json"
+            fi
+        fi
+        if gcloud storage cat "$url" > "$TMP/log" 2>/dev/null; then
+            n=$(wc -l < "$TMP/log")
+            [ "$n" -gt "$seen" ] && tail -n +"$((seen + 1))" "$TMP/log"
+            seen=$n
+        fi
+        if gcloud storage ls "$B_LOGS/$name/result.json" >/dev/null 2>&1; then
+            # The VM reports first, then waits for its cache uploads and pushes
+            # the log once more before it deletes itself: follow it until it is
+            # gone (not when it was kept after a failure on purpose).
+            local kept waits=0
+            kept=$(gcloud storage cat "$B_LOGS/$name/result.json" 2>/dev/null | python3 -I -c '
+import json, sys
+r = json.load(sys.stdin)
+print(int(r.get("status") != "ok" and "keep-on-fail" in (r.get("flags") or [])))' 2>/dev/null || echo 0)
+            while [ "$kept" != 1 ] && [ "$waits" -lt 140 ] && [ -n "$(gcloud compute instances list \
+                    --project "$P" --filter "name=$name AND status!=TERMINATED" --format 'value(name)' 2>/dev/null)" ]; do
+                [ "$waits" = 0 ] && echo "(result reported; waiting for the VM to finish its uploads and delete itself)"
+                sleep 30; waits=$((waits + 1))
+                if gcloud storage cat "$url" > "$TMP/log" 2>/dev/null; then
+                    n=$(wc -l < "$TMP/log")
+                    [ "$n" -gt "$seen" ] && tail -n +"$((seen + 1))" "$TMP/log"
+                    seen=$n
+                fi
+            done
+            [ "$waits" -ge 140 ] && echo "(VM $name still exists after 70 min; check gk3cloud status)"
+            gcloud storage cat "$url" > "$TMP/log" 2>/dev/null && tail -n +"$((seen + 1))" "$TMP/log"
+            show_result "$name"
+            return
+        fi
+        sleep 60
+    done
+}
+
+show_result() {
+    local json
+    json=$(gcloud storage cat "$B_LOGS/$1/result.json" 2>/dev/null) || { echo "(no result yet)"; return; }
+    python3 -I -c '
+import json, sys
+r = json.loads(sys.stdin.read())
+print("result: %s%s" % (r.get("status"), "" if r.get("status") == "ok" else " (stage %s)" % r.get("failed_stage")))
+t = r.get("timings") or []
+if t:
+    print("timings: " + ", ".join("%s %dm" % (s, (n + 59) // 60) for s, n in t if n >= 30)
+          + "; total %dm" % ((sum(n for _, n in t) + 59) // 60))
+c = r.get("ccache") or {}
+if c.get("enabled"):
+    src = {"restored": "restored", "empty": "empty at start", "failed": "restore failed, started empty",
+           "restoring": "run ended before the restore was used"}.get(c.get("source"), "?")
+    if c.get("hit_rate") is not None:
+        print("ccache: %.1f%% hits (%d of %d), %.1f GiB, %s" % (
+            100 * c["hit_rate"], c["hits"], c["hits"] + c["misses"], c.get("size_gib", 0), src))
+    else:
+        print("ccache: no compilations recorded (stats missing or zero), %s" % src)
+for f in r.get("files") or []:
+    print("  %-40s %8.1f MiB" % (f["name"], f["size"] / 2**20))
+' <<<"$json"
+}
+
+cmd_status() {
+    need_project
+    gcloud compute instances list --project "$P" --filter 'labels.gk3=build' \
+        --format 'table(name,zone.basename(),status,scheduling.provisioningModel,creationTimestamp.date("%m-%d %H:%M"))'
+    echo
+    local d
+    for d in $(gcloud storage ls "$B_LOGS/" 2>/dev/null | tail -n 5); do
+        d=${d%/}; d=${d##*/}
+        echo "-- $d"
+        show_result "$d"
+    done
+}
+
+# ------------------------------------------------------------------ fetch / kill
+cmd_fetch() {
+    need_project
+    local name=${1:?usage: gk3cloud fetch NAME [DIR]} dest=${2:-$GK3C_FETCH_DIR/${1:-}}
+    gcloud storage cat "$B_LOGS/$name/result.json" > "$TMP/result.json" 2>/dev/null \
+        || die "no result.json for $name yet"
+    python3 -I - "$TMP/result.json" > "$TMP/files.tsv" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r.get("status") != "ok":
+    sys.exit("build %s did not succeed: status=%s stage=%s" % (r.get("name"), r.get("status"), r.get("failed_stage")))
+for f in r["files"]:
+    print("\t".join([f["name"], str(f["size"]), f["sha256"], f["url"]]))
+PY
+    mkdir -p "$dest"
+    local need avail
+    need=$(awk -F'\t' '{s += $2} END {print s + 0}' "$TMP/files.tsv")
+    # The WSL disk image lives on C:, so a download into WSL also uses C: space.
+    for d in "$dest" /mnt/c; do
+        [ -d "$d" ] || continue
+        avail=$(df -B1 --output=avail "$d" | tail -n 1)
+        [ "$avail" -gt $((need + 2 * 1024 ** 3)) ] \
+            || die "$d has $((avail / 1024 ** 2)) MiB free; need $((need / 1024 ** 2)) MiB plus 2 GiB"
+    done
+    local fname size sum url
+    while IFS=$'\t' read -r fname size sum url; do
+        if [ -f "$dest/$fname" ] && [ "$(sha256sum "$dest/$fname" | cut -d' ' -f1)" = "$sum" ]; then
+            echo "have $fname"; continue
+        fi
+        say "downloading $fname ($((size / 1024 ** 2)) MiB)"
+        curl -fL --retry 5 --retry-delay 5 -C - -o "$dest/$fname.part" "$url" \
+            || die "download failed: $fname (URLs expire after 7 days)"
+        [ "$(sha256sum "$dest/$fname.part" | cut -d' ' -f1)" = "$sum" ] \
+            || { rm -f "$dest/$fname.part"; die "sha256 mismatch: $fname"; }
+        mv "$dest/$fname.part" "$dest/$fname"
+    done < "$TMP/files.tsv"
+    cp "$TMP/result.json" "$dest/result.json"
+    say "artifacts in $dest"
+}
+
+cmd_kill() {
+    need_project
+    local name=${1:?usage: gk3cloud kill NAME} zone
+    zone=$(gcloud compute instances list --project "$P" --filter "name=$name" --format 'value(zone.basename())')
+    [ -n "$zone" ] || die "no instance named $name"
+    gcloud compute instances delete "$name" --project "$P" --zone "$zone" --quiet
+}
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case $cmd in
+    setup|inputs|secret|build|log|status|fetch|kill) "cmd_$cmd" "$@" ;;
+    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
