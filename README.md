@@ -25,18 +25,20 @@
 | `commit` | 由`gk3cloud build`预先上传了源码包的提交（完整SHA）；填写后以它为准，`ref`仅作为名称 |
 | `options` | 构建选项，见下文 |
 
-同一时间只运行一个构建，后发起的构建会排队等待。只有已合入`dev`的提交会发布为预发布版本；其他提交（例如尚未推送的本地分支）的构建保留为草稿，仅仓库成员可见。
+同一时间只运行一个构建。已有构建在运行时，新发起的构建会排队等待；排队中的构建只保留最新的一个，更早排队的会被取消。
+
+只有已合入`dev`的提交会发布为预发布版本；其他提交（例如尚未推送的本地分支）的构建保留为草稿，仅仓库成员可见。Actions的运行日志是公开的：草稿构建的日志中只显示提交的SHA与各阶段的起止时间，不显示提交说明与编译输出，完整日志只附在草稿中。
 
 构建选项：`--no-ccache`（不使用ccache，GCS中的缓存保持不变）、`--prebuilt-kernel`（不编译内核，改用预置文件包中的`prebuilt-boot/`）、`--on-demand`（改用按需实例）、`--keep-on-fail`（构建失败时保留实例以便排查，6小时上限仍然生效）、`--version STR`（设置`GK3_VERSION`）、`--inputs NAME`（指定预置文件包）、`--zone ZONE`（只尝试该可用区）。
 
-维护者也可以在本机发起构建，例如构建尚未推送的分支。本机需要gaokun-android的检出、已登录的`gcloud`与`gh`：
+维护者也可以在本机发起构建，例如构建尚未推送的分支。本机需要已登录的`gcloud`与`gh`，以及gaokun-android的检出：放在本仓库旁边（与本仓库同级），或上一级目录中，也可以用环境变量`GK3C_REPO`指定。
 
 ```sh
 ./gk3cloud build                      # 构建upstream/dev
 ./gk3cloud build --ref <分支或提交>    # 本地未推送的分支同样可以构建，结果保留为草稿
 ./gk3cloud status                     # 构建实例与最近几次构建的结果
 ./gk3cloud log <实例名> -f             # 跟踪日志，直至构建结束
-./gk3cloud fetch <实例名>              # 下载产物并校验SHA256（草稿也可以）
+./gk3cloud fetch <实例名> [目录]       # 下载该构建的Release附件，按其SHA256SUMS校验（草稿也可以）；默认目录为./<实例名>
 ./gk3cloud kill <实例名>               # 删除构建实例
 ```
 
@@ -48,9 +50,9 @@
 GitHub Actions（手动发起）
   ├─ 经Workload Identity Federation登录Google Cloud（不保存任何长期密钥）
   ├─ 创建草稿Release
-  ├─ 启动构建实例，交给它本次运行的GITHUB_TOKEN（仅能写入本仓库，运行结束即失效）
+  ├─ 启动构建实例，交给它本次运行的GITHUB_TOKEN（对本仓库有写权限，运行结束即失效）
   ├─ 跟踪构建日志，约1小时
-  └─ 核对产物，写入说明，发布预发布版本；构建失败时删除草稿
+  └─ 核对产物，写入说明，发布预发布版本；构建失败或运行被取消时，删除构建实例与草稿
 
 构建实例（GCE，c3d-standard-60-lssd，Spot）
   ├─ 从私有GCS桶取回预置文件包、.repo缓存与ccache
@@ -92,9 +94,13 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，方
 ## 安全
 
 - workflow只能手动发起（`workflow_dispatch`）。Google Cloud只为本仓库`main`分支上的`build.yml`的手动运行签发凭据，条件中固定了组织与仓库的ID。
-- workflow使用的服务账号`gk3-dispatch`只能创建、列出和删除以`gk3-builder`身份运行的实例，读取预置文件与日志，并向缓存桶添加源码包。
+- workflow使用的服务账号`gk3-dispatch`可以管理本项目中的实例与磁盘（项目中只有构建实例），附加到实例上的服务账号只能是`gk3-builder`；它可以读取日志桶与缓存桶（源码包、`.repo`缓存、ccache），向缓存桶添加源码包，但不能读取存放预置文件的桶。
 - 构建实例的服务账号`gk3-builder`只能读取预置文件、读写缓存与日志桶，并删除实例；它无法创建实例。
-- 构建实例需要运行从网上同步的整套crDroid源码，因此只拿到本次运行的`GITHUB_TOKEN`：它只能写入本仓库，运行结束即失效。`main`分支受保护，该令牌无法修改流水线本身。
+- 构建实例需要运行从网上同步的整套crDroid源码，它拿到的是本次运行的`GITHUB_TOKEN`，而不是长期有效的令牌。该令牌在运行期间（最长约6小时）对本仓库有写权限：可以管理Release与附件、推送`main`以外的分支和标签。为限制它的影响：
+  - `main`分支受规则集保护，只有仓库管理员可以推送或合并，该令牌无法修改流水线本身；
+  - 已发布的Release不可修改（不可变发布），其附件与标签无法被替换或删除；
+  - 发布前，workflow核对草稿中的附件与构建实例报告的文件一一对应、大小一致，并删除其他附件。
+  如需彻底不让构建实例持有GitHub令牌，可以改为由构建实例将产物上传至GCS、再由workflow转存到Release，代价是可能产生GCS出站流量费用（按标价每次构建约0.2美元）。
 
 ## 一次性准备
 
@@ -104,7 +110,7 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，方
 
 ```sh
 ./gk3cloud setup                          # 启用API，创建服务账号、角色、GCS桶与Workload Identity Federation
-./gk3cloud inputs <预置文件包目录>          # 上传预置文件包，并设为当前使用的包
+./gk3cloud inputs <预置文件包目录>         # 上传预置文件包，并设为当前使用的包
 ```
 
 `setup`最后打印的`workload_identity_provider`与`service_account`须与`.github/workflows/build.yml`中的一致。

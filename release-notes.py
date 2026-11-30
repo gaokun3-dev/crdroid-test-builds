@@ -28,6 +28,12 @@ def git(repo, *args):
                           text=True).stdout
 
 
+def plain(text):
+    """Pull request titles are shown as text: no mentions, links, images or HTML."""
+    text = re.sub(r"([\\`*_{}\[\]()#+!|~:])", r"\\\1", text)
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("@", "&#64;")
+
+
 def merged_prs(repo, prev, sha):
     out = git(repo, "log", "--first-parent", "--merges", "--format=%H%x1f%s%x1f%b%x1e",
               "%s..%s" % (prev, sha))
@@ -78,9 +84,9 @@ def main():
         if prs:
             for num, title in prs:
                 if num is None:
-                    out.append("- %s" % title)
+                    out.append("- %s" % plain(title))
                 else:
-                    out.append("- [#%d](%s/pull/%d) %s" % (num, src, num, title))
+                    out.append("- [#%d](%s/pull/%d) %s" % (num, src, num, plain(title)))
         else:
             out.append("自上次测试构建以来没有合并新的PR。")
         out.append("")

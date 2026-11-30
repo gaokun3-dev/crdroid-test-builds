@@ -28,9 +28,13 @@ GK3C_DISPATCH_SA=${GK3C_DISPATCH_SA:-gk3-dispatch}
 GK3C_WIF_POOL=${GK3C_WIF_POOL:-github}
 GK3C_WIF_PROVIDER=${GK3C_WIF_PROVIDER:-gaokun3-dev}
 
-# gaokun-android checkout used to resolve refs and to cut the source bundle.
-GK3C_REPO=${GK3C_REPO:-$WS/gaokun-android}
-# Prebuilts bundle uploaded by `gk3cloud inputs` when no directory is given.
-GK3C_INPUTS_DIR=${GK3C_INPUTS_DIR:-$WS/build/prebuilts-20261125}
-# Where `gk3cloud fetch` puts artifacts.
-GK3C_FETCH_DIR=${GK3C_FETCH_DIR:-$WS/build/cloud}
+# gaokun-android checkout used to resolve refs and to cut the source bundle:
+# next to this repository (as in the GitHub workflow), else one level up.
+if [ -z "${GK3C_REPO:-}" ]; then
+    GK3C_REPO=$HERE/../gaokun-android
+    if [ ! -e "$GK3C_REPO/.git" ] && [ -e "$HERE/../../gaokun-android/.git" ]; then
+        GK3C_REPO=$HERE/../../gaokun-android
+    fi
+fi
+# Where `gk3cloud fetch` puts a build's directory when no DIR is given (default: .).
+GK3C_FETCH_DIR=${GK3C_FETCH_DIR:-}

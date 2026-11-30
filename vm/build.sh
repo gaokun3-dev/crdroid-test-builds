@@ -6,7 +6,8 @@
 # in gk3cloud). All parameters come from instance metadata:
 #   gk3-commit     gaokun-android commit to build (full SHA)
 #   gk3-bundle     gs:// URL of a git bundle that contains gk3-commit
-#   gk3-inputs     gs:// URL of the prebuilts bundle (.tar.zst)
+#   gk3-inputs-bucket  gs:// bucket holding prebuilts/<name>.tar.zst and prebuilts/CURRENT
+#   gk3-inputs-name    optional prebuilts bundle name (default: the one named in CURRENT)
 #   gk3-cache      gs:// bucket for the .repo cache and the ccache
 #   gk3-logs       gs:// bucket for logs and result.json
 #   gk3-gh-release API URL of the (draft) GitHub release that takes the artifacts
@@ -36,7 +37,9 @@ ZONE=$(md instance/zone); ZONE=${ZONE##*/}
 MACHINE=$(md instance/machine-type); MACHINE=${MACHINE##*/}
 COMMIT=$(attr gk3-commit)
 BUNDLE=$(attr gk3-bundle)
-INPUTS=$(attr gk3-inputs)
+INPUTS_B=$(attr gk3-inputs-bucket)
+INPUTS_NAME=$(attr gk3-inputs-name)
+INPUTS=
 CACHE=$(attr gk3-cache)
 LOGS="$(attr gk3-logs)/$NAME"
 GH_RELEASE=$(attr gk3-gh-release)
@@ -84,7 +87,7 @@ write_result() {
     GK3_CACHE_HIT=$CACHE_HIT GK3_BUILD_UTC=$BUILD_UTC GK3_SPL=$SPL GK3_RELEASE=$GH_RELEASE \
     GK3_CCACHE=$USE_CC GK3_CC_SRC=$CC_SRC GK3_KMODE=$KMODE GK3_K_REL=$K_REL \
     GK3_K_VSHA=$K_VSHA GK3_K_DSHA=$K_DSHA GK3_K_DIFF=$K_DIFF GK3_K_FUZZ=$K_FUZZ \
-    GK3_INPUTS=$(basename "$INPUTS" .tar.zst) \
+    GK3_INPUTS=$([ -n "$INPUTS" ] && basename "$INPUTS" .tar.zst) \
     GK3_STATE=$STATE python3 -I - > "$STATE/result.json" <<'PY'
 import json, os
 e = os.environ
@@ -290,6 +293,10 @@ git -C "$G" checkout -q --detach "$COMMIT"
 echo "gaokun-android: $(git -C "$G" log -1 --format='%h %cs %s')"
 
 stage inputs
+# Resolved here: only this VM's account may read the inputs bucket.
+[ -n "$INPUTS_NAME" ] || INPUTS_NAME=$(gcloud storage cat "$INPUTS_B/prebuilts/CURRENT" | tr -d '\n')
+[[ $INPUTS_NAME =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid prebuilts bundle name: $INPUTS_NAME"
+INPUTS=$INPUTS_B/prebuilts/$INPUTS_NAME.tar.zst
 mkdir -p "$W/inputs"
 gcloud storage cat "$INPUTS" | zstd -dc | tar -x -C "$W/inputs"
 ( cd "$W/inputs/device/huawei/gaokun3" && sha256sum -c --quiet ../../../SHA256SUMS ) \
