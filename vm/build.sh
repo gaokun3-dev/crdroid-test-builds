@@ -343,15 +343,6 @@ done
 repo manifest -r -o "$W/crdroid-manifest.xml"
 du -sh .repo | cut -f1 | sed 's/^/.repo size: /'
 
-if [ "$CACHE_REFRESH" = 1 ]; then
-    # Runs during the build at idle priority. CURRENT moves to the new set only
-    # once all its shards are uploaded, so an interrupted upload leaves the old cache.
-    echo "repo cache: uploading a fresh copy in the background"
-    nice -n 19 ionice -c 3 bash /opt/gk3/repo-cache.sh upload "$REPO_CACHE" "$SRC" "$W" \
-        > "$W/cache-upload.log" 2>&1 &
-    CACHE_PID=$!
-fi
-
 # ---------------------------------------------------------------- tree preparation
 stage tree
 cd "$SRC"
@@ -373,6 +364,17 @@ bash "$G/scripts/camera/setup-libcamera-tree.sh" "$SRC" "$W/libcamera" \
     || die "setup-libcamera-tree.sh failed"
 bash "$G/scripts/mesa-a17/regen.sh" "$SRC/external/mesa3d" --allow-crdroid-tree --tree "$SRC" \
     || die "mesa regen.sh failed"
+
+if [ "$CACHE_REFRESH" = 1 ]; then
+    # Started after the tree stage: crdroid-tree-fixes.py writes objects and indexes
+    # into the project git dirs under .repo, and tar fails on files that change while
+    # it reads them. Runs during the build at idle priority. CURRENT moves to the new set only
+    # once all its shards are uploaded, so an interrupted upload leaves the old cache.
+    echo "repo cache: uploading a fresh copy in the background"
+    nice -n 19 ionice -c 3 bash /opt/gk3/repo-cache.sh upload "$REPO_CACHE" "$SRC" "$W" \
+        > "$W/cache-upload.log" 2>&1 &
+    CACHE_PID=$!
+fi
 
 # ---------------------------------------------------------------- kernel
 # Waited for only now: nothing above needs it.
