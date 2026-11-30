@@ -503,10 +503,16 @@ finish_release() {
     python3 -I "$HERE/release-notes.py" "$TMP/result.json" "$GK3C_REPO" "$GK3C_SRC_REPO" "$sha" "$ref" \
         "${prev:-}" "$publish" "$GK3C_SRC_BRANCH" "$GITHUB_SERVER_URL/$GK3C_GH_REPO/actions/runs/$GITHUB_RUN_ID" \
         "$TMP/title" > "$TMP/notes.md" || return 1
-    gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -F body=@"$TMP/notes.md" \
+    # Every edit of a draft repeats tag_name: GitHub resets a draft's tag to
+    # "untagged-..." when an update leaves it out, and publishing then creates
+    # that tag (which immutable releases keep for good).
+    gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F body=@"$TMP/notes.md" \
         -f name="$(cat "$TMP/title")" -F prerelease=true -f make_latest=false >/dev/null || return 1
     if [ "$publish" = 1 ]; then
-        gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -F draft=false >/dev/null || return 1
+        local tag
+        tag=$(gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F draft=false --jq .tag_name) \
+            || return 1
+        [ "$tag" = "$name" ] || { echo "error: the release was published with tag $tag instead of $name" >&2; return 1; }
         say "published $GITHUB_SERVER_URL/$GK3C_GH_REPO/releases/tag/$name"
     else
         say "kept as a draft: ${sha:0:12} is not on $GK3C_SRC_BRANCH"
