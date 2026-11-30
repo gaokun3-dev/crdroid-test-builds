@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# Copied from experiments/prebuilts-20261124/check-set.sh (2026-11-24): the
-# assertions of gaokun-android scripts/sync-device-tree.sh, run against a staged
-# device/huawei/gaokun3 tree. build.sh runs it before the build.
-# Local version of the assertions in scripts/sync-device-tree.sh (steps 2a, 2e, 3, 3a-3c),
-# run against a staged device/huawei/gaokun3 tree instead of the build machine.
+# The assertions of gaokun-android scripts/sync-device-tree.sh (steps 2a, 2e,
+# 3, 3a-3c), run against a staged device/huawei/gaokun3 tree instead of the
+# build machine. build.sh runs it before the build.
 #   bash check-set.sh <staged device/huawei/gaokun3> <gaokun-android repo>
 set -uo pipefail
 D=${1:?}; G=${2:?}; bad=0

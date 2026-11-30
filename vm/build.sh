@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Builds crDroid for gaokun3 on a throwaway GCE VM, uploads the artifacts to
-# R2 and deletes this VM on exit.
+# a GitHub release and deletes this VM on exit.
 #
-# Started by cloud-init as the transient systemd unit gk3-build (see
-# cmd_build in cloud/gk3cloud). All parameters come from instance metadata:
+# Started by cloud-init as the transient systemd unit gk3-build (see start_vm
+# in gk3cloud). All parameters come from instance metadata:
 #   gk3-commit     gaokun-android commit to build (full SHA)
 #   gk3-bundle     gs:// URL of a git bundle that contains gk3-commit
 #   gk3-inputs     gs:// URL of the prebuilts bundle (.tar.zst)
 #   gk3-cache      gs:// bucket for the .repo cache and the ccache
 #   gk3-logs       gs:// bucket for logs and result.json
-#   gk3-r2-secret  Secret Manager secret holding the R2 credentials
-#   gk3-flags      space-separated: keep-on-fail with-super spot no-ccache prebuilt-kernel
+#   gk3-gh-release API URL of the (draft) GitHub release that takes the artifacts
+#   gk3-gh-token   GitHub token that may upload to it: the token of the workflow
+#                  run that started this VM, valid only while that run lasts
+#   gk3-flags      space-separated: keep-on-fail spot no-ccache prebuilt-kernel
 #   gk3-version    optional GK3_VERSION (ro.vendor.gaokun3.version)
 #
 # The recipe follows gaokun-android docs/BUILDING.zh-CN.md, plus the Mesa
@@ -37,7 +39,7 @@ BUNDLE=$(attr gk3-bundle)
 INPUTS=$(attr gk3-inputs)
 CACHE=$(attr gk3-cache)
 LOGS="$(attr gk3-logs)/$NAME"
-R2_SECRET=$(attr gk3-r2-secret)
+GH_RELEASE=$(attr gk3-gh-release)
 FLAGS=" $(attr gk3-flags) "
 GK3_VER=$(attr gk3-version)
 has() { [[ $FLAGS == *" $1 "* ]]; }
@@ -63,7 +65,7 @@ STAGE=boot; STAGE_T=$(date +%s); TIMES=()
 STATUS=failed; RC=1; DONE=0; CACHE_HIT=0; CACHE_PID=; PUSH_PID=
 CC_SRC=empty; CC_RESTORE_PID=; CC_PID=; CC_T0=   # CC_SRC: empty restoring restored failed
 KMODE=; KERNEL_PID=; K_REL=; K_VSHA=; K_DSHA=; K_DIFF=; K_FUZZ=   # KMODE: prebuilt building built failed
-BUILD_UTC=; PREFIX=
+BUILD_UTC=; SPL=
 mkdir -p "$STATE"
 
 die() { echo "FATAL [$STAGE]: $*"; exit 1; }
@@ -79,7 +81,7 @@ write_result() {
     printf '%s\n' "${TIMES[@]}" > "$STATE/timings.txt"
     GK3_NAME=$NAME GK3_ZONE=$ZONE GK3_MACHINE=$MACHINE GK3_COMMIT=$COMMIT \
     GK3_FLAGS=$FLAGS GK3_STATUS=$STATUS GK3_RC=$RC GK3_FAILED_STAGE=$1 \
-    GK3_CACHE_HIT=$CACHE_HIT GK3_BUILD_UTC=$BUILD_UTC GK3_PREFIX=$PREFIX \
+    GK3_CACHE_HIT=$CACHE_HIT GK3_BUILD_UTC=$BUILD_UTC GK3_SPL=$SPL GK3_RELEASE=$GH_RELEASE \
     GK3_CCACHE=$USE_CC GK3_CC_SRC=$CC_SRC GK3_KMODE=$KMODE GK3_K_REL=$K_REL \
     GK3_K_VSHA=$K_VSHA GK3_K_DSHA=$K_DSHA GK3_K_DIFF=$K_DIFF GK3_K_FUZZ=$K_FUZZ \
     GK3_INPUTS=$(basename "$INPUTS" .tar.zst) \
@@ -123,7 +125,8 @@ print(json.dumps({
     "status": e["GK3_STATUS"], "rc": int(e["GK3_RC"]),
     "failed_stage": e["GK3_FAILED_STAGE"] if e["GK3_STATUS"] != "ok" else None,
     "repo_cache_hit": e["GK3_CACHE_HIT"] == "1",
-    "build_utc": e["GK3_BUILD_UTC"] or None, "r2_prefix": e["GK3_PREFIX"] or None,
+    "build_utc": e["GK3_BUILD_UTC"] or None, "security_patch": e["GK3_SPL"] or None,
+    "release": e["GK3_RELEASE"] or None,
     "inputs": e["GK3_INPUTS"] or None, "ccache": cc, "kernel": kern,
     "timings": timings, "files": files,
 }, indent=1))
@@ -481,6 +484,7 @@ ZIP=$(ls -t "$OUT"/crDroidAndroid-*.zip 2>/dev/null | head -n 1 || true)
 [ -n "$ZIP" ] || die "no OTA zip in $OUT"
 BUILD_UTC=$(sed -n 's/^ro\.build\.date\.utc=//p' "$OUT/system/build.prop" 2>/dev/null | head -n 1 || true)
 [ -n "$BUILD_UTC" ] || die "no ro.build.date.utc in system/build.prop"
+SPL=$(sed -n 's/^ro\.build\.version\.security_patch=//p' "$OUT/system/build.prop" 2>/dev/null | head -n 1 || true)
 JTS=$(sed -n 's/.*"timestamp"[^0-9]*\([0-9]\+\).*/\1/p' "$OUT/gaokun3.json" 2>/dev/null | head -n 1 || true)
 [ "$JTS" = "$BUILD_UTC" ] || echo "WARNING: gaokun3.json timestamp=${JTS:-<none>} != ro.build.date.utc=$BUILD_UTC"
 mkdir -p "$ART"
@@ -489,25 +493,14 @@ cp "$ZIP" "$OUT/boot.img" "$ART/"
 cp "$OUT/system/build.prop" "$ART/system-build.prop"
 cp "$OUT/vendor/build.prop" "$ART/vendor-build.prop"
 cp "$W/crdroid-manifest.xml" "$ART/"
-if has with-super; then
-    zstd -q -T0 -12 --long "$OUT/super.img" -o "$ART/super.img.zst"
-fi
 ( cd "$ART" && sha256sum -- * > "$STATE/SHA256SUMS" && cp "$STATE/SHA256SUMS" SHA256SUMS )
 ls -l "$ART"
 
 stage upload
-PREFIX="builds/${BUILD_UTC}-${COMMIT:0:12}"
-umask 077
-gcloud secrets versions access latest --secret="$R2_SECRET" > /run/gk3-r2.env
-set -a; . /run/gk3-r2.env; set +a
-rm -f /run/gk3-r2.env
-umask 022
-for f in "$ART"/*; do
-    python3 -I "$G/scripts/r2-upload.py" "$R2_BUCKET" "$f" "$PREFIX/$(basename "$f")" \
-        application/octet-stream || die "R2 upload failed: $(basename "$f")"
-done
-python3 -I /opt/gk3/presign.py "$PREFIX" "$ART" > "$STATE/files.json" || die "presign failed"
-unset R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+[ -n "$GH_RELEASE" ] || die "no gk3-gh-release in the instance metadata"
+# The token stays out of the log and of the shell's environment.
+GK3_GH_TOKEN=$(attr gk3-gh-token) python3 -I /opt/gk3/gh-upload.py "$GH_RELEASE" "$ART"/* \
+    > "$STATE/files.json" || die "upload to the GitHub release failed"
 
-echo "=== done: build $BUILD_UTC, artifacts under $PREFIX"
+echo "=== done: build $BUILD_UTC, artifacts uploaded to $GH_RELEASE"
 DONE=1

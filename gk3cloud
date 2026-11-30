@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Local driver for the GCE build pipeline (see cloud/README.md).
+# Driver for the GCE build pipeline (see README.md).
 #
 #   gk3cloud setup                one-time project setup; safe to run again
 #   gk3cloud inputs [DIR]         upload a prebuilts bundle (default: $GK3C_INPUTS_DIR)
-#   gk3cloud secret [--no-test]   test the R2 credentials, then store them in Secret Manager
-#   gk3cloud build [options]      start one build VM
-#       --ref REF        gaokun-android commit-ish to build (default: upstream/dev)
+#   gk3cloud build [options]      start a build through the GitHub workflow
+#       --ref REF        gaokun-android commit-ish to build (default: upstream/dev);
+#                        unpushed commits build too, their release stays a draft
 #       --on-demand      standard VM instead of Spot
 #       --keep-on-fail   keep the VM after a failed build (max-run-duration still applies)
-#       --with-super     also upload super.img.zst
 #       --no-ccache      build without ccache; the cache in GCS is left untouched
 #       --prebuilt-kernel  use the inputs bundle's prebuilt-boot instead of building the kernel
 #       --version STR    set GK3_VERSION (ro.vendor.gaokun3.version)
 #       --inputs NAME    prebuilts bundle name (default: the last one uploaded)
 #       --zone ZONE      try only this zone
+#   gk3cloud ci                   run one build (GitHub workflow only)
 #   gk3cloud log NAME [-f]        show the build log; -f follows until the run ends
 #   gk3cloud status               build VMs and the last results
 #   gk3cloud fetch NAME [DIR]     download and verify a build's artifacts
@@ -35,20 +35,31 @@ need_project() {
     [ -n "$GK3C_PROJECT" ] || die "no project: run 'gcloud config set project <id>' or set GK3C_PROJECT"
     P=$GK3C_PROJECT
     SA_EMAIL=$GK3C_SA@$P.iam.gserviceaccount.com
+    DISPATCH_EMAIL=$GK3C_DISPATCH_SA@$P.iam.gserviceaccount.com
     B_INPUTS=gs://$P-gk3-inputs
     B_CACHE=gs://$P-gk3-cache
     B_LOGS=gs://$P-gk3-logs
 }
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+# A draft release that `ci` created and has not handed over yet; deleted on exit.
+DRAFT_ID=
+cleanup() {
+    if [ -n "$DRAFT_ID" ]; then
+        gh api -X DELETE "repos/$GK3C_GH_REPO/releases/$DRAFT_ID" >/dev/null 2>&1 \
+            && echo "== deleted the draft release" || echo "warning: could not delete draft release $DRAFT_ID" >&2
+    fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
 
 # ------------------------------------------------------------------ setup
 cmd_setup() {
     need_project
+    command -v gh >/dev/null || die "gh is not installed (needed to look up the GitHub repository IDs)"
     say "enabling APIs"
-    gcloud services enable compute.googleapis.com iam.googleapis.com \
-        secretmanager.googleapis.com storage.googleapis.com --project "$P"
+    gcloud services enable compute.googleapis.com iam.googleapis.com iamcredentials.googleapis.com \
+        sts.googleapis.com storage.googleapis.com --project "$P"
 
     say "service account $SA_EMAIL"
     gcloud iam service-accounts describe "$SA_EMAIL" --project "$P" >/dev/null 2>&1 \
@@ -65,13 +76,7 @@ cmd_setup() {
         gcloud iam roles create "$GK3C_ROLE" --project "$P" --title "gk3 build VM self-delete" \
             --permissions "$perms" --stage GA >/dev/null
     fi
-    local i
-    for i in 1 2 3 4 5 6; do   # a new service account takes a moment to become visible to IAM
-        gcloud projects add-iam-policy-binding "$P" --member "serviceAccount:$SA_EMAIL" \
-            --role "projects/$P/roles/$GK3C_ROLE" --condition None --quiet >/dev/null && break
-        [ "$i" = 6 ] && die "cannot bind $GK3C_ROLE to $SA_EMAIL"
-        sleep 10
-    done
+    bind_project "serviceAccount:$SA_EMAIL" "projects/$P/roles/$GK3C_ROLE"
 
     local b
     for b in "$B_INPUTS" "$B_CACHE" "$B_LOGS"; do
@@ -95,7 +100,67 @@ cmd_setup() {
         gcloud storage buckets add-iam-policy-binding "$b" --member "serviceAccount:$SA_EMAIL" \
             --role roles/storage.objectAdmin >/dev/null
     done
-    say "setup done; next: gk3cloud inputs, gk3cloud secret"
+
+    # The GitHub workflow acts as this account: it may create, list and delete
+    # VMs that run as the build VMs' account, read the inputs and the logs, and
+    # add source bundles to the cache bucket. It cannot read the caches' secrets
+    # (there are none) or change IAM.
+    say "service account $DISPATCH_EMAIL (GitHub workflow)"
+    gcloud iam service-accounts describe "$DISPATCH_EMAIL" --project "$P" >/dev/null 2>&1 \
+        || gcloud iam service-accounts create "$GK3C_DISPATCH_SA" --project "$P" \
+               --display-name "gk3 GitHub workflow"
+    bind_project "serviceAccount:$DISPATCH_EMAIL" roles/compute.instanceAdmin.v1
+    gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" --project "$P" \
+        --member "serviceAccount:$DISPATCH_EMAIL" --role roles/iam.serviceAccountUser >/dev/null
+    gcloud storage buckets add-iam-policy-binding "$B_INPUTS" --member "serviceAccount:$DISPATCH_EMAIL" \
+        --role roles/storage.objectViewer >/dev/null
+    gcloud storage buckets add-iam-policy-binding "$B_LOGS" --member "serviceAccount:$DISPATCH_EMAIL" \
+        --role roles/storage.objectViewer >/dev/null
+    for r in roles/storage.objectViewer roles/storage.objectCreator; do
+        gcloud storage buckets add-iam-policy-binding "$B_CACHE" --member "serviceAccount:$DISPATCH_EMAIL" \
+            --role "$r" >/dev/null
+    done
+
+    # Workload Identity Federation: only a manual run of this repository's
+    # build workflow on main gets a token. The IDs pin the owner and the
+    # repository, so a deleted and re-created repository of the same name does not.
+    local owner_id repo_id pnum cond pool=$GK3C_WIF_POOL prov=$GK3C_WIF_PROVIDER
+    owner_id=$(gh api "repos/$GK3C_GH_REPO" --jq .owner.id) || die "cannot read $GK3C_GH_REPO"
+    repo_id=$(gh api "repos/$GK3C_GH_REPO" --jq .id)
+    pnum=$(gcloud projects describe "$P" --format 'value(projectNumber)')
+    cond="assertion.repository_owner_id == '$owner_id' && assertion.repository_id == '$repo_id'"
+    cond+=" && assertion.workflow_ref == '$GK3C_GH_REPO/.github/workflows/build.yml@refs/heads/main'"
+    cond+=" && assertion.event_name == 'workflow_dispatch'"
+    say "workload identity pool $pool, provider $prov"
+    gcloud iam workload-identity-pools describe "$pool" --project "$P" --location global >/dev/null 2>&1 \
+        || gcloud iam workload-identity-pools create "$pool" --project "$P" --location global \
+               --display-name "GitHub Actions" >/dev/null
+    local pargs=(--project "$P" --location global --workload-identity-pool "$pool"
+        --attribute-mapping "google.subject=assertion.sub,attribute.repository_id=assertion.repository_id,attribute.workflow_ref=assertion.workflow_ref"
+        --attribute-condition "$cond")
+    if gcloud iam workload-identity-pools providers describe "$prov" --project "$P" --location global \
+            --workload-identity-pool "$pool" >/dev/null 2>&1; then
+        gcloud iam workload-identity-pools providers update-oidc "$prov" "${pargs[@]}" >/dev/null
+    else
+        gcloud iam workload-identity-pools providers create-oidc "$prov" "${pargs[@]}" \
+            --issuer-uri https://token.actions.githubusercontent.com >/dev/null
+    fi
+    gcloud iam service-accounts add-iam-policy-binding "$DISPATCH_EMAIL" --project "$P" \
+        --role roles/iam.workloadIdentityUser \
+        --member "principalSet://iam.googleapis.com/projects/$pnum/locations/global/workloadIdentityPools/$pool/attribute.repository_id/$repo_id" >/dev/null
+    say "setup done. The workflow authenticates with:"
+    echo "   workload_identity_provider: projects/$pnum/locations/global/workloadIdentityPools/$pool/providers/$prov"
+    echo "   service_account: $DISPATCH_EMAIL"
+}
+
+bind_project() {
+    local i
+    for i in 1 2 3 4 5 6; do   # a new service account takes a moment to become visible to IAM
+        gcloud projects add-iam-policy-binding "$P" --member "$1" --role "$2" \
+            --condition None --quiet >/dev/null && return
+        sleep 10
+    done
+    die "cannot bind $2 to $1"
 }
 
 # ------------------------------------------------------------------ inputs
@@ -121,98 +186,40 @@ cmd_inputs() {
     say "done; builds now use $name"
 }
 
-# ------------------------------------------------------------------ secret
-# Does what a build VM does with the credentials: upload an object, download
-# it through a presigned URL, delete it.
-r2_probe() {
-    local up=$GK3C_REPO/scripts/r2-upload.py key url
-    key=gk3cloud-probe/$(date -u +%Y%m%dT%H%M%SZ)-$$
-    mkdir -p "$TMP/probe"
-    printf 'gk3cloud credential test\n' > "$TMP/probe/probe.txt"
-    export R2_ENDPOINT=$1 R2_BUCKET=$2 R2_ACCESS_KEY_ID=$3 R2_SECRET_ACCESS_KEY=$4
-    say "testing the credentials against bucket $2 (upload, presigned download, delete)"
-    python3 -I "$up" "$2" "$TMP/probe/probe.txt" "$key/probe.txt" text/plain \
-        || die "upload failed: check the keys, the bucket name, that the token may write to it, and that a bucket with a jurisdiction uses that jurisdiction's endpoint (or skip this test with: secret --no-test)"
-    url=$(python3 -I "$HERE/vm/presign.py" "$key" "$TMP/probe" \
-          | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[0]["url"])')
-    local code
-    code=$(curl -sS --retry 3 -o "$TMP/probe.got" -w '%{http_code}' "$url") || code=000
-    if [ "$code" != 200 ] || ! cmp -s "$TMP/probe.got" "$TMP/probe/probe.txt"; then
-        echo "presigned GET: HTTP $code $(head -c 400 "$TMP/probe.got" 2>/dev/null)" >&2
-        python3 -I "$up" --delete "$2" "$key/probe.txt" >/dev/null
-        die "upload worked, but the download through a presigned URL failed"
-    fi
-    python3 -I "$up" --delete "$2" "$key/probe.txt" >/dev/null \
-        || echo "warning: could not delete the test object $key/probe.txt" >&2
-    unset R2_ENDPOINT R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
-    say "credentials work"
-}
-
-cmd_secret() {
-    need_project
-    local ep bk ak sk
-    # Buckets created with a jurisdiction (us, eu, fedramp) answer only on
-    # https://<account-id>.<jurisdiction>.r2.cloudflarestorage.com.
-    read -rp "R2 S3 endpoint (https://<account-id>[.<jurisdiction>].r2.cloudflarestorage.com): " ep
-    read -rp "R2 bucket: " bk
-    read -rp "R2 access key ID: " ak
-    read -rsp "R2 secret access key: " sk; echo
-    ep=${ep//[[:space:]]/}; bk=${bk//[[:space:]]/}; ak=${ak//[[:space:]]/}; sk=${sk//[[:space:]]/}
-    [ -n "$ep" ] && [ -n "$bk" ] && [ -n "$ak" ] && [ -n "$sk" ] || die "all four values are required"
-    # The dashboard shows the S3 API URL with /<bucket> appended; r2-upload.py wants the bare host.
-    ep=${ep%/}; ep=${ep%/"$bk"}
-    [[ $ep =~ ^https://[^/]+$ ]] || die "endpoint must be https://<account-id>.r2.cloudflarestorage.com, without a path"
-    say "access key ID: ${#ak} characters, ending in ${ak: -4}; secret access key: ${#sk} characters"
-    [[ $ak =~ ^[0-9a-f]{32}$ && $sk =~ ^[0-9a-f]{64}$ ]] \
-        || echo "warning: R2 keys are normally 32 and 64 lowercase hex characters" >&2
-    if [ "${1:-}" != --no-test ]; then
-        r2_probe "$ep" "$bk" "$ak" "$sk"
-    fi
-    printf 'R2_ENDPOINT=%q\nR2_BUCKET=%q\nR2_ACCESS_KEY_ID=%q\nR2_SECRET_ACCESS_KEY=%q\n' \
-        "$ep" "$bk" "$ak" "$sk" > "$TMP/r2.env"
-    if gcloud secrets describe "$GK3C_SECRET" --project "$P" >/dev/null 2>&1; then
-        gcloud secrets versions add "$GK3C_SECRET" --project "$P" --data-file "$TMP/r2.env" >/dev/null
-    else
-        gcloud secrets create "$GK3C_SECRET" --project "$P" --replication-policy user-managed \
-            --locations "$GK3C_REGION" --data-file "$TMP/r2.env" >/dev/null
-    fi
-    rm -f "$TMP/r2.env"
-    gcloud secrets add-iam-policy-binding "$GK3C_SECRET" --project "$P" \
-        --member "serviceAccount:$SA_EMAIL" --role roles/secretmanager.secretAccessor >/dev/null
-    say "stored in secret $GK3C_SECRET"
-}
-
-# ------------------------------------------------------------------ build
+# ------------------------------------------------------------------ build helpers
 b64() { base64 -w0 "$1"; }
 
-cmd_build() {
-    need_project
-    local ref=upstream/dev spot=1 keep=0 super=0 ccache=1 pkernel=0 version= inputs= zones=$GK3C_ZONES
+# Build options shared by `build` and `ci`. Sets the O_* variables and FWD
+# (the options again, for the workflow). Values are checked here because the
+# workflow passes them on from its free-text input.
+parse_build_opts() {
+    O_SPOT=1; O_KEEP=0; O_CCACHE=1; O_PKERNEL=0; O_VERSION=; O_INPUTS=; O_ZONES=$GK3C_ZONES; FWD=()
     while [ $# -gt 0 ]; do
         case $1 in
-            --ref) ref=${2:?}; shift ;;
-            --on-demand) spot=0 ;;
-            --keep-on-fail) keep=1 ;;
-            --with-super) super=1 ;;
-            --no-ccache) ccache=0 ;;
-            --prebuilt-kernel) pkernel=1 ;;
-            --version) version=${2:?}; shift ;;
-            --inputs) inputs=${2:?}; shift ;;
-            --zone) zones=${2:?}; shift ;;
+            --on-demand) O_SPOT=0 ;;
+            --keep-on-fail) O_KEEP=1 ;;
+            --no-ccache) O_CCACHE=0 ;;
+            --prebuilt-kernel) O_PKERNEL=1 ;;
+            --version) O_VERSION=${2:?--version needs a value}
+                [[ $O_VERSION =~ ^[A-Za-z0-9._+-]+$ ]] || die "--version: only [A-Za-z0-9._+-]"
+                FWD+=("$1"); shift ;;
+            --inputs) O_INPUTS=${2:?--inputs needs a value}
+                [[ $O_INPUTS =~ ^[A-Za-z0-9._-]+$ ]] || die "--inputs: only [A-Za-z0-9._-]"
+                FWD+=("$1"); shift ;;
+            --zone) O_ZONES=${2:?--zone needs a value}
+                [[ $O_ZONES =~ ^[a-z0-9-]+$ ]] || die "--zone: not a zone name"
+                FWD+=("$1"); shift ;;
             *) die "unknown option: $1" ;;
         esac
-        shift
+        FWD+=("$1"); shift
     done
-    [[ -z $version || $version =~ ^[A-Za-z0-9._+-]+$ ]] || die "--version: only [A-Za-z0-9._+-]"
+}
 
-    local sha
-    sha=$(git -C "$GK3C_REPO" rev-parse --verify --quiet "$ref^{commit}") || die "unknown ref: $ref"
-    say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha")"
-
-    # Same check as sync-device-tree.sh step 0: a broken XML in the device tree
-    # only fails minutes into a full build, so catch it before starting a VM.
-    mkdir -p "$TMP/dt"
-    git -C "$GK3C_REPO" archive "$sha" device/huawei/gaokun3 | tar -x -C "$TMP/dt"
+# Same check as sync-device-tree.sh step 0: a broken XML in the device tree
+# only fails minutes into a full build, so catch it before starting a VM.
+check_xml() {
+    rm -rf "$TMP/dt"; mkdir -p "$TMP/dt"
+    git -C "$GK3C_REPO" archive "$1" device/huawei/gaokun3 | tar -x -C "$TMP/dt"
     python3 -I - "$TMP/dt/device/huawei/gaokun3" <<'PY' || die "the device tree has XML files that do not parse"
 import sys, pathlib, xml.etree.ElementTree as ET
 root = pathlib.Path(sys.argv[1]); bad = 0
@@ -225,39 +232,42 @@ for p in sorted(root.rglob("*.xml")):
         print("  bad XML: %s: %s" % (p.relative_to(root), e)); bad += 1
 sys.exit(1 if bad else 0)
 PY
+}
 
-    if [ -z "$inputs" ]; then
-        inputs=$(gcloud storage cat "$B_INPUTS/prebuilts/CURRENT" 2>/dev/null | tr -d '\n') \
+# Sets INPUTS_NAME to the prebuilts bundle a build uses and checks that it exists.
+resolve_inputs() {
+    INPUTS_NAME=$O_INPUTS
+    if [ -z "$INPUTS_NAME" ]; then
+        INPUTS_NAME=$(gcloud storage cat "$B_INPUTS/prebuilts/CURRENT" 2>/dev/null | tr -d '\n') \
             || die "no prebuilts uploaded yet: run gk3cloud inputs"
     fi
-    gcloud storage ls "$B_INPUTS/prebuilts/$inputs.tar.zst" >/dev/null 2>&1 \
-        || die "prebuilts bundle $inputs not found in $B_INPUTS"
-    gcloud secrets describe "$GK3C_SECRET" --project "$P" >/dev/null 2>&1 \
-        || die "secret $GK3C_SECRET is missing: run gk3cloud secret"
+    gcloud storage ls "$B_INPUTS/prebuilts/$INPUTS_NAME.tar.zst" >/dev/null 2>&1 \
+        || die "prebuilts bundle $INPUTS_NAME not found in $B_INPUTS"
+}
 
-    # Ship the exact commit as a git bundle, so unpushed branches build too.
-    local bundle=$B_CACHE/src/$sha.bundle tref=refs/gk3cloud/build-$$
-    if ! gcloud storage ls "$bundle" >/dev/null 2>&1; then
-        git -C "$GK3C_REPO" update-ref "$tref" "$sha"
-        git -C "$GK3C_REPO" bundle create "$TMP/src.bundle" "$tref" 2>/dev/null \
-            || { git -C "$GK3C_REPO" update-ref -d "$tref"; die "git bundle failed"; }
-        git -C "$GK3C_REPO" update-ref -d "$tref"
-        say "uploading source bundle ($(du -h "$TMP/src.bundle" | cut -f1))"
-        gcloud storage cp -q "$TMP/src.bundle" "$bundle"
-    fi
+# Ships the exact commit to the VM as a git bundle, so unpushed commits build too.
+ensure_bundle() {
+    local sha=$1 bundle=$B_CACHE/src/$1.bundle tref=refs/gk3cloud/build-$$
+    gcloud storage ls "$bundle" >/dev/null 2>&1 && return
+    git -C "$GK3C_REPO" update-ref "$tref" "$sha"
+    git -C "$GK3C_REPO" bundle create "$TMP/src.bundle" "$tref" 2>/dev/null \
+        || { git -C "$GK3C_REPO" update-ref -d "$tref"; die "git bundle failed"; }
+    git -C "$GK3C_REPO" update-ref -d "$tref"
+    say "uploading source bundle ($(du -h "$TMP/src.bundle" | cut -f1))"
+    gcloud storage cp -q "$TMP/src.bundle" "$bundle"
+}
 
-    local flags=""
-    [ "$keep" = 1 ] && flags+=" keep-on-fail"
-    [ "$super" = 1 ] && flags+=" with-super"
-    [ "$spot" = 1 ] && flags+=" spot"
-    [ "$ccache" = 0 ] && flags+=" no-ccache"
-    [ "$pkernel" = 1 ] && flags+=" prebuilt-kernel"
-
+# start_vm NAME SHA RELEASE_URL TOKEN_FILE: creates the build VM; sets VM_ZONE.
+start_vm() {
+    local name=$1 sha=$2 release=$3 tokfile=$4 flags="" f
+    [ "$O_KEEP" = 1 ] && flags+=" keep-on-fail"
+    [ "$O_SPOT" = 1 ] && flags+=" spot"
+    [ "$O_CCACHE" = 0 ] && flags+=" no-ccache"
+    [ "$O_PKERNEL" = 1 ] && flags+=" prebuilt-kernel"
     {
         echo '#cloud-config'
         echo 'write_files:'
-        local f
-        for f in build.sh build-kernel.sh repo-cache.sh presign.py check-set.sh; do
+        for f in build.sh build-kernel.sh repo-cache.sh gh-upload.py check-set.sh; do
             printf '  - path: /opt/gk3/%s\n    permissions: "0755"\n    encoding: b64\n    content: %s\n' \
                 "$f" "$(b64 "$HERE/vm/$f")"
         done
@@ -265,15 +275,15 @@ PY
         echo '  - [systemd-run, --unit=gk3-build, --collect, /bin/bash, /opt/gk3/build.sh]'
     } > "$TMP/user-data"
 
-    local name meta
-    name=gk3b-$(date -u +%y%m%d-%H%M)-${sha:0:7}
-    meta="^;^gk3-commit=$sha;gk3-bundle=$bundle;gk3-inputs=$B_INPUTS/prebuilts/$inputs.tar.zst"
-    meta+=";gk3-cache=$B_CACHE;gk3-logs=$B_LOGS;gk3-r2-secret=$GK3C_SECRET;gk3-flags=${flags# }"
-    [ -n "$version" ] && meta+=";gk3-version=$version"
+    local meta
+    meta="^;^gk3-commit=$sha;gk3-bundle=$B_CACHE/src/$sha.bundle;gk3-inputs=$B_INPUTS/prebuilts/$INPUTS_NAME.tar.zst"
+    meta+=";gk3-cache=$B_CACHE;gk3-logs=$B_LOGS;gk3-gh-release=$release;gk3-flags=${flags# }"
+    [ -n "$O_VERSION" ] && meta+=";gk3-version=$O_VERSION"
     # --max-run-duration may still be beta-only in older gcloud releases.
     local create=(gcloud compute instances create)
     gcloud compute instances create --help 2>/dev/null | grep -q -- --max-run-duration \
         || create=(gcloud beta compute instances create)
+    # The token goes in from a file: it stays out of the process list and the log.
     local args=(
         --project "$P" --machine-type "$GK3C_MACHINE"
         --image-family "$GK3C_IMAGE_FAMILY" --image-project "$GK3C_IMAGE_PROJECT"
@@ -282,16 +292,17 @@ PY
         --service-account "$SA_EMAIL" --scopes cloud-platform
         --max-run-duration "$GK3C_MAX_RUN" --instance-termination-action DELETE
         --labels "gk3=build,commit=${sha:0:12}"
-        --metadata-from-file "user-data=$TMP/user-data,shutdown-script=$HERE/vm/shutdown.sh"
+        --metadata-from-file "user-data=$TMP/user-data,shutdown-script=$HERE/vm/shutdown.sh,gk3-gh-token=$tokfile"
         --metadata "$meta"
     )
-    [ "$spot" = 1 ] && args+=(--provisioning-model SPOT)
+    [ "$O_SPOT" = 1 ] && args+=(--provisioning-model SPOT)
 
-    local z out started=
-    for z in $zones; do
-        say "creating $name in $z ($GK3C_MACHINE, $([ "$spot" = 1 ] && echo Spot || echo on-demand))"
+    local z out
+    VM_ZONE=
+    for z in $O_ZONES; do
+        say "creating $name in $z ($GK3C_MACHINE, $([ "$O_SPOT" = 1 ] && echo Spot || echo on-demand))"
         if out=$("${create[@]}" "$name" --zone "$z" "${args[@]}" 2>&1); then
-            started=$z; break
+            VM_ZONE=$z; break
         fi
         echo "$out" >&2
         if grep -qiE 'RESOURCE_POOL_EXHAUSTED|STOCKOUT|does not have enough resources|not available in|not supported in zone' <<<"$out"; then
@@ -299,10 +310,149 @@ PY
         fi
         die "instance creation failed"
     done
-    [ -n "$started" ] || die "no zone in [$zones] can provide $GK3C_MACHINE right now"
-    say "started $name in $started"
-    echo "   follow:  $0 log $name -f"
-    echo "   fetch:   $0 fetch $name"
+    [ -n "$VM_ZONE" ] || die "no zone in [$O_ZONES] can provide $GK3C_MACHINE right now"
+    say "started $name in $VM_ZONE"
+}
+
+# ------------------------------------------------------------------ build (local)
+# Builds run in the GitHub workflow, which holds the token for the release.
+# This stages the commit in GCS and starts the workflow for it.
+cmd_build() {
+    need_project
+    command -v gh >/dev/null || die "gh is not installed"
+    local ref=upstream/dev args=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --ref) ref=${2:?--ref needs a value}; shift ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    parse_build_opts "${args[@]}"
+
+    local sha label
+    sha=$(git -C "$GK3C_REPO" rev-parse --verify --quiet "$ref^{commit}") || die "unknown ref: $ref"
+    say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha")"
+    check_xml "$sha"
+    resolve_inputs
+    ensure_bundle "$sha"
+    # The ref only labels the release; the commit decides what is built.
+    label=${ref#upstream/}; label=${label#origin/}
+    [[ $label =~ ^[A-Za-z0-9._/-]+$ ]] || label=${sha:0:12}
+
+    local before url
+    before=$(gh run list -R "$GK3C_GH_REPO" --workflow build.yml --limit 1 --json databaseId --jq '.[0].databaseId // 0')
+    gh workflow run build.yml -R "$GK3C_GH_REPO" --ref main \
+        -f ref="$label" -f commit="$sha" -f options="${FWD[*]}" >/dev/null
+    say "workflow started for $label (${sha:0:12})"
+    local i
+    for i in 1 2 3 4 5 6; do
+        sleep 5
+        url=$(gh run list -R "$GK3C_GH_REPO" --workflow build.yml --limit 1 --json databaseId,url \
+              --jq ".[0] | select(.databaseId != $before) | .url")
+        [ -n "$url" ] && break
+    done
+    echo "   run:     ${url:-https://github.com/$GK3C_GH_REPO/actions/workflows/build.yml}"
+    echo "   the VM name (for log/fetch/kill) appears in the run's log and in: $0 status"
+}
+
+# ------------------------------------------------------------------ ci (GitHub workflow)
+# Inputs come from the environment: IN_REF (branch, tag or commit in the
+# source repository; for IN_COMMIT only a label), IN_COMMIT (a full SHA
+# whose bundle `build` staged in GCS), IN_OPTIONS (build options).
+cmd_ci() {
+    [ "${GITHUB_ACTIONS:-}" = true ] \
+        || die "ci runs only in the GitHub workflow: it hands the run's own token to the build VM"
+    : "${GH_TOKEN:?}" "${GITHUB_SHA:?}" "${GITHUB_RUN_ID:?}" "${GITHUB_SERVER_URL:?}"
+    [ "${GITHUB_REPOSITORY:-}" = "$GK3C_GH_REPO" ] || die "this workflow belongs to $GK3C_GH_REPO"
+    need_project
+    local ref=${IN_REF:-$GK3C_SRC_BRANCH} commit=${IN_COMMIT:-} opts=() sha
+    [[ $ref =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid ref: $ref"
+    # Split on whitespace without globbing.
+    read -r -a opts <<<"${IN_OPTIONS:-}"
+    parse_build_opts "${opts[@]}"
+
+    if [ -n "$commit" ]; then
+        [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "commit must be a full 40-character SHA"
+        sha=$commit
+        if ! git -C "$GK3C_REPO" cat-file -e "$sha^{commit}" 2>/dev/null; then
+            gcloud storage cp -q "$B_CACHE/src/$sha.bundle" "$TMP/src.bundle" \
+                || die "commit $sha is neither in $GK3C_SRC_REPO nor staged in $B_CACHE/src"
+            git -C "$GK3C_REPO" fetch -q "$TMP/src.bundle" '+refs/*:refs/staged/*'
+            git -C "$GK3C_REPO" cat-file -e "$sha^{commit}" 2>/dev/null || die "the staged bundle lacks $sha"
+        fi
+    else
+        local c
+        for c in "refs/remotes/origin/$ref" "refs/tags/$ref" "$ref"; do
+            sha=$(git -C "$GK3C_REPO" rev-parse --verify --quiet "$c^{commit}") && break
+        done
+        [ -n "$sha" ] || die "unknown ref in $GK3C_SRC_REPO: $ref"
+    fi
+    say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha") ($ref)"
+    check_xml "$sha"
+    resolve_inputs
+    ensure_bundle "$sha"
+
+    # Builds of commits on the source branch are published; others stay drafts.
+    local publish=0
+    git -C "$GK3C_REPO" merge-base --is-ancestor "$sha" "refs/remotes/origin/$GK3C_SRC_BRANCH" 2>/dev/null \
+        && publish=1
+
+    local name rel_url
+    name=gk3b-$(date -u +%y%m%d-%H%M)-${sha:0:7}
+    DRAFT_ID=$(gh api -X POST "repos/$GK3C_GH_REPO/releases" -f tag_name="$name" \
+        -f target_commitish="$GITHUB_SHA" -f name="$name" -f body="Building." \
+        -F draft=true -F prerelease=true --jq .id) || die "cannot create the draft release"
+    rel_url=https://api.github.com/repos/$GK3C_GH_REPO/releases/$DRAFT_ID
+    say "draft release $name ($DRAFT_ID)"
+
+    ( umask 077; printf '%s' "$GH_TOKEN" > "$TMP/gh-token" )
+    start_vm "$name" "$sha" "$rel_url" "$TMP/gh-token"
+    rm -f "$TMP/gh-token"
+    echo "   VM: $name ($VM_ZONE)"
+
+    cmd_log "$name" -f
+    gcloud storage cat "$B_LOGS/$name/result.json" > "$TMP/result.json" 2>/dev/null \
+        || die "no result.json for $name"
+    local status
+    status=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status"))' "$TMP/result.json")
+    [ "$status" = ok ] || die "build $name: $status"
+
+    # The whole log goes with the artifacts.
+    gcloud storage cp -q "$B_LOGS/$name/build.log" "$TMP/build.log"
+    GK3_GH_TOKEN=$GH_TOKEN python3 -I "$HERE/vm/gh-upload.py" "$rel_url" "$TMP/build.log" >/dev/null \
+        || die "cannot attach build.log"
+
+    # Every artifact the VM reported must be on the release, at its size.
+    gh api "repos/$GK3C_GH_REPO/releases/$DRAFT_ID/assets?per_page=100" > "$TMP/assets.json"
+    python3 -I - "$TMP/result.json" "$TMP/assets.json" <<'PY' || die "the release does not hold every artifact"
+import json, sys
+files = json.load(open(sys.argv[1]))["files"]
+have = {a["name"]: a["size"] for a in json.load(open(sys.argv[2]))}
+bad = [f["name"] for f in files if have.get(f["name"]) != f["size"]]
+if not files or bad:
+    sys.exit("missing or wrong size: %s" % (", ".join(bad) or "no files reported"))
+PY
+
+    # The previous published build, for the list of merged pull requests.
+    local prev
+    prev=$(gh api "repos/$GK3C_GH_REPO/releases?per_page=50" \
+        --jq '[.[] | select(.draft | not)][0].body // ""' | sed -n 's/.*gk3-commit: \([0-9a-f]\{40\}\).*/\1/p' | head -n 1)
+    git -C "$GK3C_REPO" cat-file -e "${prev:-0}^{commit}" 2>/dev/null || prev=
+    python3 -I "$HERE/release-notes.py" "$TMP/result.json" "$GK3C_REPO" "$GK3C_SRC_REPO" "$sha" "$ref" \
+        "${prev:-}" "$publish" "$GK3C_SRC_BRANCH" "$GITHUB_SERVER_URL/$GK3C_GH_REPO/actions/runs/$GITHUB_RUN_ID" \
+        "$TMP/title" > "$TMP/notes.md"
+
+    gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$DRAFT_ID" -F body=@"$TMP/notes.md" \
+        -f name="$(cat "$TMP/title")" -F prerelease=true -f make_latest=false >/dev/null
+    if [ "$publish" = 1 ]; then
+        gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$DRAFT_ID" -F draft=false >/dev/null \
+            || die "cannot publish the release"
+        say "published $GITHUB_SERVER_URL/$GK3C_GH_REPO/releases/tag/$name"
+    else
+        say "kept as a draft: ${sha:0:12} is not on $GK3C_SRC_BRANCH"
+    fi
+    DRAFT_ID=
 }
 
 # ------------------------------------------------------------------ log / status
@@ -392,6 +542,8 @@ elif ks == "building":
     print("kernel: the run ended before the kernel build was used")
 if r.get("inputs"):
     print("inputs: %s" % r["inputs"])
+if r.get("release"):
+    print("release: %s" % r["release"])
 for f in r.get("files") or []:
     print("  %-40s %8.1f MiB" % (f["name"], f["size"] / 2**20))
 ' <<<"$json"
@@ -411,8 +563,10 @@ cmd_status() {
 }
 
 # ------------------------------------------------------------------ fetch / kill
+# Downloads through the GitHub API, which serves drafts too.
 cmd_fetch() {
     need_project
+    command -v gh >/dev/null || die "gh is not installed"
     local name=${1:?usage: gk3cloud fetch NAME [DIR]} dest=${2:-$GK3C_FETCH_DIR/${1:-}}
     gcloud storage cat "$B_LOGS/$name/result.json" > "$TMP/result.json" 2>/dev/null \
         || die "no result.json for $name yet"
@@ -422,26 +576,28 @@ r = json.load(open(sys.argv[1]))
 if r.get("status") != "ok":
     sys.exit("build %s did not succeed: status=%s stage=%s" % (r.get("name"), r.get("status"), r.get("failed_stage")))
 for f in r["files"]:
-    print("\t".join([f["name"], str(f["size"]), f["sha256"], f["url"]]))
+    if "id" not in f:
+        sys.exit("build %s predates the GitHub releases; its artifacts are not there" % r.get("name"))
+    print("\t".join([f["name"], str(f["size"]), f["sha256"], str(f["id"])]))
 PY
     mkdir -p "$dest"
-    local need avail
+    local need avail d
     need=$(awk -F'\t' '{s += $2} END {print s + 0}' "$TMP/files.tsv")
-    # The WSL disk image lives on C:, so a download into WSL also uses C: space.
+    # Under WSL the Linux disk image lives on C:, so a download into WSL also uses C: space.
     for d in "$dest" /mnt/c; do
         [ -d "$d" ] || continue
         avail=$(df -B1 --output=avail "$d" | tail -n 1)
         [ "$avail" -gt $((need + 2 * 1024 ** 3)) ] \
             || die "$d has $((avail / 1024 ** 2)) MiB free; need $((need / 1024 ** 2)) MiB plus 2 GiB"
     done
-    local fname size sum url
-    while IFS=$'\t' read -r fname size sum url; do
+    local fname size sum id
+    while IFS=$'\t' read -r fname size sum id; do
         if [ -f "$dest/$fname" ] && [ "$(sha256sum "$dest/$fname" | cut -d' ' -f1)" = "$sum" ]; then
             echo "have $fname"; continue
         fi
         say "downloading $fname ($((size / 1024 ** 2)) MiB)"
-        curl -fL --retry 5 --retry-delay 5 -C - -o "$dest/$fname.part" "$url" \
-            || die "download failed: $fname (URLs expire after 7 days)"
+        gh api -H 'Accept: application/octet-stream' "repos/$GK3C_GH_REPO/releases/assets/$id" \
+            > "$dest/$fname.part" || die "download failed: $fname"
         [ "$(sha256sum "$dest/$fname.part" | cut -d' ' -f1)" = "$sum" ] \
             || { rm -f "$dest/$fname.part"; die "sha256 mismatch: $fname"; }
         mv "$dest/$fname.part" "$dest/$fname"
@@ -463,6 +619,6 @@ cmd_kill() {
 # branch exits, so nothing after it is ever read from a changed file.
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
-    setup|inputs|secret|build|log|status|fetch|kill) "cmd_$cmd" "$@"; exit ;;
+    setup|inputs|build|ci|log|status|fetch|kill) "cmd_$cmd" "$@"; exit ;;
     *) sed -n '2,/^# Output is plain ASCII/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

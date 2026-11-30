@@ -1,0 +1,66 @@
+# Builds crDroid for gaokun3 on a GCE build VM and publishes the artifacts as
+# a prerelease of this repository (see README.md). Manual runs only.
+name: Build
+
+run-name: Build ${{ inputs.ref }}${{ inputs.commit && format(' ({0})', inputs.commit) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: gaokun-android branch, tag or commit to build (with commit, only a label)
+        required: true
+        default: dev
+      commit:
+        description: Full SHA of a commit that gk3cloud build has staged in GCS (overrides ref)
+        required: false
+        default: ''
+      options:
+        description: Build options, e.g. --no-ccache --prebuilt-kernel --on-demand
+        required: false
+        default: ''
+
+# contents: write creates the release; id-token: write signs in to Google Cloud.
+permissions:
+  contents: write
+  id-token: write
+
+# The GCE quotas allow one build VM at a time.
+concurrency:
+  group: gk3-build
+  cancel-in-progress: false
+
+env:
+  GK3C_PROJECT: gk3-build-us-east1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    # GitHub-hosted jobs end after 6 h; a build takes about 1 h.
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pipeline
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: gaokun3-dev/gaokun-android
+          ref: dev
+          path: gaokun-android
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: projects/899442423768/locations/global/workloadIdentityPools/github/providers/gaokun3-dev
+          service_account: gk3-dispatch@gk3-build-us-east1.iam.gserviceaccount.com
+
+      - name: Build and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_REF: ${{ inputs.ref }}
+          IN_COMMIT: ${{ inputs.commit }}
+          IN_OPTIONS: ${{ inputs.options }}
+        run: pipeline/gk3cloud ci
