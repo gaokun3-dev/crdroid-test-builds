@@ -15,6 +15,8 @@
 #       --inputs NAME    prebuilts bundle name (default: the last one uploaded)
 #       --zone ZONE      try only this zone
 #   gk3cloud ci                   run one build (GitHub workflow only)
+#   gk3cloud ci-gk3boot           build gk3boot.efi and fastboot.img for that build
+#                                 (GitHub workflow, arm64 runner)
 #   gk3cloud log NAME [-f]        show the build log; -f follows until the run ends
 #   gk3cloud status               build VMs and the last results
 #   gk3cloud fetch NAME [DIR]     download a build's release assets and verify them
@@ -105,7 +107,7 @@ cmd_setup() {
     done
     printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}\n' > "$TMP/lc-logs.json"
     # A failed ccache upload can leave ccache.tar.part behind; a good one is moved away at once.
-    printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30,"matchesPrefix":["src/"]}},{"action":{"type":"Delete"},"condition":{"age":1,"matchesPrefix":["ccache/ccache.tar.part"]}}]}\n' > "$TMP/lc-cache.json"
+    printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30,"matchesPrefix":["src/","gk3boot/"]}},{"action":{"type":"Delete"},"condition":{"age":1,"matchesPrefix":["ccache/ccache.tar.part"]}}]}\n' > "$TMP/lc-cache.json"
     gcloud storage buckets update "$B_LOGS" --lifecycle-file "$TMP/lc-logs.json" >/dev/null
     gcloud storage buckets update "$B_CACHE" --lifecycle-file "$TMP/lc-cache.json" >/dev/null
     # Every build overwrites the caches (ccache up to 20 GB, .repo about 100 GB
@@ -301,6 +303,7 @@ start_vm() {
     meta="^;^gk3-commit=$sha;gk3-bundle=$B_CACHE/src/$sha.bundle;gk3-inputs-bucket=$B_INPUTS"
     [ -n "$O_INPUTS" ] && meta+=";gk3-inputs-name=$O_INPUTS"
     meta+=";gk3-cache=$B_CACHE;gk3-logs=$B_LOGS;gk3-gh-release=$release;gk3-flags=${flags# }"
+    meta+=";gk3-gk3boot=$B_CACHE/gk3boot/$sha;gk3-run=$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}"
     [ -n "$O_VERSION" ] && meta+=";gk3-version=$O_VERSION"
     # --max-run-duration may still be beta-only in older gcloud releases.
     local create=(gcloud compute instances create)
@@ -395,40 +398,51 @@ cmd_build() {
 # The run's log is public. For a commit that is not on the source branch
 # (its release stays a draft) it shows only the stages, not the commit's
 # subject or the build output.
-cmd_ci() {
-    [ "${GITHUB_ACTIONS:-}" = true ] \
-        || die "ci runs only in the GitHub workflow: it hands the run's own token to the build VM"
-    : "${GH_TOKEN:?}" "${GITHUB_SHA:?}" "${GITHUB_RUN_ID:?}" "${GITHUB_SERVER_URL:?}"
+#
+# Both jobs of the workflow start with ci_resolve, which checks the
+# environment, parses the build options and resolves the commit: it sets
+# CI_REF, CI_SHA and CI_PUBLISH (1: the commit is on the source branch).
+ci_resolve() {
+    [ "${GITHUB_ACTIONS:-}" = true ] || die "ci and ci-gk3boot run only in the GitHub workflow"
+    : "${GITHUB_RUN_ID:?}"
     [ "${GITHUB_REPOSITORY:-}" = "$GK3C_GH_REPO" ] || die "this workflow belongs to $GK3C_GH_REPO"
     need_project
     need_repo
-    local ref=${IN_REF:-$GK3C_SRC_BRANCH} commit=${IN_COMMIT:-} opts=() sha=
-    [[ $ref =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid ref: $ref"
+    local commit=${IN_COMMIT:-} opts=() c
+    CI_REF=${IN_REF:-$GK3C_SRC_BRANCH}; CI_SHA=; CI_PUBLISH=0
+    [[ $CI_REF =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid ref: $CI_REF"
     # Split on whitespace without globbing.
     read -r -a opts <<<"${IN_OPTIONS:-}"
     parse_build_opts "${opts[@]}"
 
     if [ -n "$commit" ]; then
         [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "commit must be a full 40-character SHA"
-        sha=$commit
-        if ! git -C "$GK3C_REPO" cat-file -e "$sha^{commit}" 2>/dev/null; then
-            gcloud storage cp -q "$B_CACHE/src/$sha.bundle" "$TMP/src.bundle" \
-                || die "commit $sha is neither in $GK3C_SRC_REPO nor staged in $B_CACHE/src"
+        CI_SHA=$commit
+        if ! git -C "$GK3C_REPO" cat-file -e "$CI_SHA^{commit}" 2>/dev/null; then
+            gcloud storage cp -q "$B_CACHE/src/$CI_SHA.bundle" "$TMP/src.bundle" \
+                || die "commit $CI_SHA is neither in $GK3C_SRC_REPO nor staged in $B_CACHE/src"
             git -C "$GK3C_REPO" fetch -q "$TMP/src.bundle" '+refs/*:refs/staged/*'
-            git -C "$GK3C_REPO" cat-file -e "$sha^{commit}" 2>/dev/null || die "the staged bundle lacks $sha"
+            git -C "$GK3C_REPO" cat-file -e "$CI_SHA^{commit}" 2>/dev/null || die "the staged bundle lacks $CI_SHA"
         fi
     else
-        local c
-        for c in "refs/remotes/origin/$ref" "refs/tags/$ref" "$ref"; do
-            sha=$(git -C "$GK3C_REPO" rev-parse --verify --quiet "$c^{commit}") && break
+        for c in "refs/remotes/origin/$CI_REF" "refs/tags/$CI_REF" "$CI_REF"; do
+            CI_SHA=$(git -C "$GK3C_REPO" rev-parse --verify --quiet "$c^{commit}") && break
         done
-        [ -n "$sha" ] || die "unknown ref in $GK3C_SRC_REPO: $ref"
+        [ -n "$CI_SHA" ] || die "unknown ref in $GK3C_SRC_REPO: $CI_REF"
     fi
 
     # Builds of commits on the source branch are published; others stay drafts.
-    local publish=0
-    git -C "$GK3C_REPO" merge-base --is-ancestor "$sha" "refs/remotes/origin/$GK3C_SRC_BRANCH" 2>/dev/null \
-        && publish=1
+    git -C "$GK3C_REPO" merge-base --is-ancestor "$CI_SHA" "refs/remotes/origin/$GK3C_SRC_BRANCH" 2>/dev/null \
+        && CI_PUBLISH=1
+    return 0
+}
+
+cmd_ci() {
+    [ "${GITHUB_ACTIONS:-}" = true ] \
+        || die "ci runs only in the GitHub workflow: it hands the run's own token to the build VM"
+    : "${GH_TOKEN:?}" "${GITHUB_SHA:?}" "${GITHUB_SERVER_URL:?}"
+    ci_resolve
+    local ref=$CI_REF sha=$CI_SHA publish=$CI_PUBLISH
     if [ "$publish" = 1 ]; then
         say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha") ($ref)"
     else
@@ -492,6 +506,48 @@ PY
             "$GITHUB_SERVER_URL/$GK3C_GH_REPO/releases" >&2
         exit 1
     fi
+}
+
+# ------------------------------------------------------------------ ci-gk3boot (GitHub workflow)
+# Builds gk3boot.efi and fastboot.img for the commit of the same run with
+# gaokun-android's scripts/gk3boot/build-prebuilt.sh, natively on an arm64
+# runner while the build VM starts. The result goes to
+# $B_CACHE/gk3boot/<commit>/gk3boot.tar (also the script's log), which the VM
+# waits for in its gk3boot stage; this account may create objects there but
+# not replace them, so a tar that exists is used as it is. A failed attempt
+# leaves failed-<run id>-<attempt>.log instead. The script's own output stays
+# out of the public run log.
+cmd_ci_gk3boot() {
+    ci_resolve
+    if [ "$O_PGK3BOOT" = 1 ]; then
+        say "gk3boot: --prebuilt-gk3boot, nothing to build"
+        return
+    fi
+    [ "$(uname -m)" = aarch64 ] || die "ci-gk3boot runs on an arm64 runner"
+    : "${RUNNER_TEMP:?}"
+    local pre=$B_CACHE/gk3boot/$CI_SHA run=$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1} rc=0 t0=$SECONDS
+    # Not under $TMP: the build containers leave root-owned files in the tree.
+    local src=$RUNNER_TEMP/gk3boot-src out=$TMP/gk3boot log=$TMP/gk3boot.log
+    if gcloud storage objects describe "$pre/gk3boot.tar" >/dev/null 2>&1; then
+        say "gk3boot for ${CI_SHA:0:12}: built by an earlier run"
+        return
+    fi
+    git -C "$GK3C_REPO" worktree add --quiet --detach "$src" "$CI_SHA"
+    if [ ! -f "$src/scripts/gk3boot/build-prebuilt.sh" ]; then
+        say "gk3boot: this commit has no scripts/gk3boot/build-prebuilt.sh; the VM uses the inputs bundle's prebuilt-gk3boot"
+        return
+    fi
+    say "gk3boot: building for ${CI_SHA:0:12} on $(uname -m)"
+    bash "$src/scripts/gk3boot/build-prebuilt.sh" "$out" > "$log" 2>&1 || rc=$?
+    if [ "$rc" != 0 ]; then
+        gcloud storage cp -q "$log" "$pre/failed-$run.log" || echo "warning: cannot upload the build log" >&2
+        die "gk3boot build failed after $((SECONDS - t0)) s (exit $rc); the VM shows the end of its log"
+    fi
+    echo "$CI_SHA" > "$out/commit"
+    cp "$log" "$out/gk3boot.log"
+    tar -cf "$TMP/gk3boot.tar" -C "$out" gk3boot.efi fastboot.img version commit gk3boot.log
+    gcloud storage cp -q "$TMP/gk3boot.tar" "$pre/gk3boot.tar"
+    say "gk3boot $(head -n 1 "$out/version" | tr -cd 'A-Za-z0-9._+-') built in $((SECONDS - t0)) s"
 }
 
 # finish_release ID NAME SHA REF PUBLISH: notes, title, and publication. Runs
@@ -713,5 +769,6 @@ cmd_kill() {
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
     setup|inputs|build|ci|log|status|fetch|kill) "cmd_$cmd" "$@"; exit ;;
+    ci-gk3boot) cmd_ci_gk3boot "$@"; exit ;;
     *) sed -n '2,/^# Output is plain ASCII/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -54,6 +54,9 @@ GitHub Actions（手动发起）
   ├─ 跟踪构建日志，约1小时
   └─ 核对产物，写入说明，发布预发布版本；构建失败或运行被取消时，删除构建实例与草稿
 
+GitHub Actions的arm64运行器（同一次运行中的另一个job，与上面同时进行）
+  └─ 从同一提交编译统一启动入口，放入缓存桶，供构建实例取用
+
 构建实例（GCE，c3d-standard-60-lssd，Spot）
   ├─ 从私有GCS桶取回预置文件包、.repo缓存与ccache
   ├─ repo sync，按gaokun-android的构建说明准备源码树，编译内核与ROM
@@ -65,12 +68,12 @@ GitHub Actions（手动发起）
 
 1. `packages`：安装构建依赖、`repo`与ccache。
 2. `disks`：将本地SSD组成RAID0，挂载于`/build`。
-3. `gaokun-android`：从源码包检出指定提交。提交中有`scripts/gk3boot/build-prebuilt.sh`且未使用`--prebuilt-gk3boot`时，随即在后台编译统一启动入口（`gk3boot.efi`与`fastboot.img`），与后面的阶段同时进行。
+3. `gaokun-android`：从源码包检出指定提交。
 4. `inputs`：取回预置文件包并校验SHA256。包中有内核配方且未使用`--prebuilt-kernel`时，随即在后台编译内核与DTB（`vm/build-kernel.sh`），与后面的阶段同时进行。
 5. `repo-restore` / `repo-sync`：并行取回`.repo`缓存的8个分片，再执行`repo sync`。缓存不存在、取回失败或超过7天时，在构建期间以最低优先级上传新的一组分片，全部上传完成后才切换。
 6. `tree`：复制设备树、预置文件和`tools/gk3boot/core`，运行`crdroid-tree-fixes.py`、`setup-libcamera-tree.sh`和Mesa的`regen.sh`。
 7. `kernel`：等待内核编译完成（失败时整个构建失败，不会退回预置的内核），替换`prebuilt-boot/`中的内核与DTB。
-8. `gk3boot`：等待统一启动入口编译完成（失败时整个构建失败），替换`prebuilt-gk3boot/`中的三个文件，然后运行`vm/check-set.sh`检查预置文件。
+8. `gk3boot`：提交中有`scripts/gk3boot/build-prebuilt.sh`且未使用`--prebuilt-gk3boot`时，等待arm64 job编译的统一启动入口（失败或40分钟内未完成时整个构建失败），校验其提交后替换`prebuilt-gk3boot/`中的三个文件。然后运行`vm/check-set.sh`检查预置文件。
 9. `ccache-restore`：等待ccache取回完成。
 10. `build`：`lunch lineage_gaokun3-cp2a-userdebug`后，在同一次调用中执行`m bacon superimage`。ccache上限20 GB，与crDroid的默认设置一样不启用direct mode，以免沿用过期的编译结果。本次新增了缓存条目时，在后台上传新的缓存。
 11. `collect` / `upload`：收集OTA包、`boot.img`、`gaokun3.json`、`build.prop`与仓库清单，上传至草稿Release（`vm/gh-upload.py`）。
@@ -83,7 +86,14 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，方
 
 ### 统一启动入口
 
-`prebuilt-gk3boot/`中的`gk3boot.efi`、`fastboot.img`与`version`同样由构建实例从同一提交编译：运行gaokun-android的`scripts/gk3boot/build-prebuilt.sh`，先跑主机单测，再在arm64容器里编出两份产物（构建实例是x86_64，经qemu-user模拟运行）。版本串按进入产物的源码最近一次改动所在的提交生成，源码不变时版本与产物都不变，OTA不会在ESP上多出新的版本目录。早于该脚本的提交，以及使用`--prebuilt-gk3boot`时，改用预置文件包中的版本。
+`prebuilt-gk3boot/`中的`gk3boot.efi`、`fastboot.img`与`version`同样从同一提交编译，但不在构建实例上进行：构建镜像是arm64的，在x86_64的构建实例上只能模拟运行，要多花十几分钟。workflow中另有一个job在GitHub的arm64运行器（`ubuntu-24.04-arm`，公开仓库免费）上运行`gk3cloud ci-gk3boot`，与构建实例的前几个阶段同时进行：
+
+- 运行gaokun-android的`scripts/gk3boot/build-prebuilt.sh`，先跑主机单测，再在arm64容器里编出两份产物；
+- 产物连同提交与构建日志打包为`gs://<项目>-gk3-cache/gk3boot/<提交>/gk3boot.tar`，构建实例在`gk3boot`阶段取用；
+- 同一提交已有这个文件时直接沿用，不再编译；编译失败时改为留下`failed-<运行ID>-<尝试次数>.log`，构建实例据此停止构建，并在日志中列出它的末尾；
+- 脚本自身的输出只进入这两个文件，不出现在公开的运行日志中。
+
+版本串按进入产物的源码最近一次改动所在的提交生成，源码不变时版本与产物都不变，OTA不会在ESP上多出新的版本目录。早于该脚本的提交，以及使用`--prebuilt-gk3boot`时，改用预置文件包中的版本。
 
 ## 私有输入与存储
 
@@ -92,15 +102,16 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，方
 | 位置 | 内容 | 保留 |
 |---|---|---|
 | `gs://<项目>-gk3-inputs` | 预置文件包（`prebuilts/<名称>.tar.zst`，含内核配方`kernel/`），`prebuilts/CURRENT`记录当前使用的包 | 长期 |
-| `gs://<项目>-gk3-cache` | `.repo`缓存（8个分片）、ccache（`ccache/ccache.tar`）、每次构建的源码包（`src/<提交>.bundle`） | 缓存长期，源码包30天 |
+| `gs://<项目>-gk3-cache` | `.repo`缓存（8个分片）、ccache（`ccache/ccache.tar`）、每次构建的源码包（`src/<提交>.bundle`）与统一启动入口（`gk3boot/<提交>/`） | 缓存长期，源码包与统一启动入口30天 |
 | `gs://<项目>-gk3-logs` | 每次构建一个目录（以实例名命名）：`build.log`、`result.json`、`error.log`、`soong.log`、`ninja_log.zst`、`kernel-logs.tar.zst`、`gk3boot.log`，失败时另有`m.log.zst`与`repo-sync.log.zst` | 30天 |
 | 本仓库的Releases | 产物 | 长期 |
 
 ## 安全
 
 - workflow只能手动发起（`workflow_dispatch`）。Google Cloud只为本仓库`main`分支上的`build.yml`的手动运行签发凭据，条件中固定了组织与仓库的ID。
-- workflow使用的服务账号`gk3-dispatch`可以管理本项目中的实例与磁盘（项目中只有构建实例），附加到实例上的服务账号只能是`gk3-builder`；它可以读取日志桶与缓存桶（源码包、`.repo`缓存、ccache），向缓存桶添加源码包，但不能读取存放预置文件的桶。
+- workflow使用的服务账号`gk3-dispatch`可以管理本项目中的实例与磁盘（项目中只有构建实例），附加到实例上的服务账号只能是`gk3-builder`；它可以读取日志桶与缓存桶（源码包、`.repo`缓存、ccache），向缓存桶添加源码包与统一启动入口，但不能读取存放预置文件的桶。
 - 构建实例的服务账号`gk3-builder`只能读取预置文件、读写缓存与日志桶，并删除实例；它无法创建实例。
+- arm64 job同样以`gk3-dispatch`登录，并在登录后运行gaokun-android的构建脚本（`build-prebuilt.sh`、Makefile与主机单测）。这些脚本因此可以使用该账号的权限，范围比构建实例的`gk3-builder`更宽。所运行的只是gaokun-android的代码：dev上的提交，或经`gk3cloud build`暂存的提交。容器只挂载源码目录，拿不到凭据。该job的`GITHUB_TOKEN`只有读权限。
 - 构建实例需要运行从网上同步的整套crDroid源码，它拿到的是本次运行的`GITHUB_TOKEN`，而不是长期有效的令牌。该令牌在运行期间（最长约6小时）对本仓库有写权限：可以管理Release与附件、推送`main`以外的分支和标签。为限制它的影响：
   - `main`分支受规则集保护，只有仓库管理员可以推送或合并，该令牌无法修改流水线本身；
   - 已发布的Release不可修改（不可变发布），其附件与标签无法被替换或删除；

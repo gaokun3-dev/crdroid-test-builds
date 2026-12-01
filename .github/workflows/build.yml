@@ -64,3 +64,43 @@ jobs:
           IN_COMMIT: ${{ inputs.commit }}
           IN_OPTIONS: ${{ inputs.options }}
         run: pipeline/gk3cloud ci
+
+  # gk3boot.efi and fastboot.img for the same commit, built natively on arm64
+  # while the build VM starts; the VM picks them up from GCS (gk3cloud ci-gk3boot).
+  gk3boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pipeline
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: gaokun3-dev/gaokun-android
+          ref: dev
+          path: gaokun-android
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: projects/899442423768/locations/global/workloadIdentityPools/github/providers/gaokun3-dev
+          service_account: gk3-dispatch@gk3-build-us-east1.iam.gserviceaccount.com
+
+      # The host unit tests link zlib.
+      - name: Host packages
+        run: |
+          dpkg -s zlib1g-dev >/dev/null 2>&1 \
+            || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends zlib1g-dev; }
+
+      - name: Build gk3boot
+        env:
+          IN_REF: ${{ inputs.ref }}
+          IN_COMMIT: ${{ inputs.commit }}
+          IN_OPTIONS: ${{ inputs.options }}
+        run: pipeline/gk3cloud ci-gk3boot

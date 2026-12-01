@@ -15,13 +15,15 @@
 #                  run that started this VM, valid only while that run lasts
 #   gk3-flags      space-separated: keep-on-fail spot no-ccache prebuilt-kernel prebuilt-gk3boot
 #   gk3-version    optional GK3_VERSION (ro.vendor.gaokun3.version)
+#   gk3-gk3boot    gs:// prefix where the workflow's arm64 job leaves gk3boot.tar
+#   gk3-run        <run id>-<attempt> of that workflow run (names its failure log)
 #
 # The recipe follows gaokun-android docs/BUILDING.zh-CN.md, plus the Mesa
 # regeneration from docs/dev/mesa-a17.md. The kernel and DTB are built here
 # from the same gaokun-android commit (build-kernel.sh, recipe in kernel/ of
 # the inputs bundle) unless prebuilt-kernel is set; gk3boot.efi and fastboot.img
-# with gaokun-android's scripts/gk3boot/build-prebuilt.sh (arm64 containers under
-# qemu-user) unless prebuilt-gk3boot is set. Output is plain ASCII.
+# come from the workflow's arm64 job (gk3cloud ci-gk3boot), which builds them
+# from the same commit, unless prebuilt-gk3boot is set. Output is plain ASCII.
 
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
@@ -47,6 +49,8 @@ LOGS="$(attr gk3-logs)/$NAME"
 GH_RELEASE=$(attr gk3-gh-release)
 FLAGS=" $(attr gk3-flags) "
 GK3_VER=$(attr gk3-version)
+GK3B_URL=$(attr gk3-gk3boot)
+RUN=$(attr gk3-run)
 has() { [[ $FLAGS == *" $1 "* ]]; }
 
 W=/build                       # local SSD (RAID0)
@@ -70,7 +74,7 @@ STAGE=boot; STAGE_T=$(date +%s); TIMES=()
 STATUS=failed; RC=1; DONE=0; CACHE_HIT=0; CACHE_PID=; PUSH_PID=
 CC_SRC=empty; CC_RESTORE_PID=; CC_PID=; CC_T0=   # CC_SRC: empty restoring restored failed
 KMODE=; KERNEL_PID=; K_REL=; K_VSHA=; K_DSHA=; K_DIFF=; K_FUZZ=   # KMODE: prebuilt building built failed
-GMODE=; GK3B_PID=; G_VER=; G_ESHA=; G_FSHA=   # gk3boot; GMODE as KMODE
+GMODE=; G_VER=; G_ESHA=; G_FSHA=   # gk3boot; GMODE as KMODE
 BUILD_UTC=; SPL=
 mkdir -p "$STATE"
 
@@ -173,12 +177,6 @@ finish() {
     if [ "$KMODE" = building ] && kill -0 "$KERNEL_PID" 2>/dev/null; then
         kill -- -"$KERNEL_PID" 2>/dev/null; sleep 2
     fi
-    # The same for the gk3boot build; its containers run under the docker daemon,
-    # not in the job's process group.
-    if [ "$GMODE" = building ] && kill -0 "$GK3B_PID" 2>/dev/null; then
-        kill -- -"$GK3B_PID" 2>/dev/null; sleep 2
-        docker ps -q 2>/dev/null | xargs -r docker kill >/dev/null 2>&1
-    fi
     [ -f "$W/gk3boot.log" ] && gcloud storage cp -q "$W/gk3boot.log" "$LOGS/gk3boot.log"
     if [ -d "$W/kernel" ]; then
         ( cd "$W" && tar -cf "$W/kernel-logs.tar" kernel.log $(ls kernel/*.log kernel/config-diff.txt kernel/kernel-config.txt 2>/dev/null) )
@@ -249,8 +247,6 @@ fi
 # installed.
 EXTRA_PKGS=()
 [ "$USE_CC" = 1 ] && EXTRA_PKGS+=(ccache)
-# gk3boot: its build images are arm64 and run under qemu-user (binfmt).
-has prebuilt-gk3boot || EXTRA_PKGS+=(docker.io qemu-user-static)
 "${APT[@]}" install --no-install-recommends "${EXTRA_PKGS[@]}" \
     mdadm git git-lfs gnupg curl rsync zip unzip zstd lz4 lzop patch bc bison flex gperf \
     build-essential g++-multilib gcc-multilib lib32readline-dev lib32z1-dev zlib1g-dev \
@@ -307,19 +303,16 @@ git -C "$G" fetch -q "$W/src.bundle" '+refs/*:refs/bundle/*'
 git -C "$G" checkout -q --detach "$COMMIT"
 echo "gaokun-android: $(git -C "$G" log -1 --format='%h %cs %s')"
 
-# gk3boot needs only the checkout: build it behind the later stages and wait for
-# it right before the prebuilts check. Commits before build-prebuilt.sh use the
-# inputs bundle's prebuilt-gk3boot.
+# gk3boot is built by the workflow's arm64 job while this VM starts; the gk3boot
+# stage waits for it right before the prebuilts check. Commits before
+# build-prebuilt.sh use the inputs bundle's prebuilt-gk3boot (so does that job).
 if has prebuilt-gk3boot; then
     GMODE=prebuilt
     echo "gk3boot: using prebuilt-gk3boot from the inputs bundle (prebuilt-gk3boot)"
 elif [ -f "$G/scripts/gk3boot/build-prebuilt.sh" ]; then
-    [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || systemctl restart systemd-binfmt
-    [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || die "qemu-aarch64 is not registered with binfmt_misc"
+    [ -n "$GK3B_URL" ] && [ -n "$RUN" ] || die "gk3-gk3boot or gk3-run missing from the metadata"
     GMODE=building
-    echo "gk3boot: building in the background (gk3boot.log)"
-    setsid nice -n 5 bash "$G/scripts/gk3boot/build-prebuilt.sh" "$W/gk3boot" > "$W/gk3boot.log" 2>&1 &
-    GK3B_PID=$!
+    echo "gk3boot: built by the workflow's arm64 job"
 else
     GMODE=prebuilt
     echo "WARNING: this commit has no scripts/gk3boot/build-prebuilt.sh; using the inputs bundle's prebuilt-gk3boot"
@@ -450,15 +443,28 @@ echo "kernel ($KMODE): vmlinuz.efi $K_VSHA, $(basename "${DTBS[0]}") $K_DSHA"
 # ---------------------------------------------------------------- gk3boot
 stage gk3boot
 PG=$SRC/device/huawei/gaokun3/prebuilt-gk3boot
-if [ -n "$GK3B_PID" ]; then
+if [ "$GMODE" = building ]; then
     T0=$(date +%s)
-    if ! wait "$GK3B_PID"; then
-        GMODE=failed
-        # The script's own messages are Chinese; this log stays ASCII (the full
-        # log is uploaded as gk3boot.log).
-        tail -n 40 "$W/gk3boot.log" | LC_ALL=C sed 's/[^[:print:][:space:]]/?/g'
-        die "gk3boot build failed (gk3boot.log)"
-    fi
+    # The job is usually done by now; it may also still be waiting for a runner.
+    until gcloud storage cp -q "$GK3B_URL/gk3boot.tar" "$W/gk3boot.tar" 2>/dev/null; do
+        if gcloud storage cp -q "$GK3B_URL/failed-$RUN.log" "$W/gk3boot.log" 2>/dev/null; then
+            GMODE=failed
+            # The script's own messages are Chinese; this log stays ASCII (the full
+            # log is uploaded as gk3boot.log).
+            tail -n 40 "$W/gk3boot.log" | LC_ALL=C sed 's/[^[:print:][:space:]]/?/g'
+            die "gk3boot build failed in the workflow's arm64 job (gk3boot.log)"
+        fi
+        if [ $(( $(date +%s) - T0 )) -ge 2400 ]; then
+            GMODE=failed
+            die "no gk3boot.tar from the workflow's arm64 job after 40 min"
+        fi
+        sleep 15 & wait $!
+    done
+    mkdir -p "$W/gk3boot"
+    tar -xf "$W/gk3boot.tar" -C "$W/gk3boot" --no-same-owner \
+        gk3boot.efi fastboot.img version commit gk3boot.log || { GMODE=failed; die "cannot unpack gk3boot.tar"; }
+    cp "$W/gk3boot/gk3boot.log" "$W/gk3boot.log"
+    [ "$(cat "$W/gk3boot/commit")" = "$COMMIT" ] || { GMODE=failed; die "gk3boot.tar was built from another commit"; }
     GMODE=built
     echo "gk3boot: waited $(( $(date +%s) - T0 )) s"
     mkdir -p "$PG"
