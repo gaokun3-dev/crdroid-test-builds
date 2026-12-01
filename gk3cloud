@@ -663,8 +663,11 @@ if c.get("enabled"):
 k = r.get("kernel") or {}
 ks = k.get("source")
 if ks == "built":
-    print("kernel: built %s, vmlinuz.efi %s, config differs from the reference in %s lines%s" % (
-        k.get("release"), (k.get("vmlinuz_sha256") or "?")[:12], k.get("config_diff_lines"),
+    print("kernel: built %s%s, vmlinuz.efi %s%s%s" % (
+        k.get("release"), " from %s" % k["tree"] if k.get("tree") else "",
+        (k.get("vmlinuz_sha256") or "?")[:12],
+        ", config differs from the reference in %s lines" % k["config_diff_lines"]
+        if k.get("config_diff_lines") is not None else "",
         ", %s patches applied with fuzz" % k["patch_fuzz"] if k.get("patch_fuzz") else ""))
 elif ks == "prebuilt":
     print("kernel: prebuilt from the inputs bundle, vmlinuz.efi %s" % (k.get("vmlinuz_sha256") or "?")[:12])

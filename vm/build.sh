@@ -73,7 +73,7 @@ USE_CC=1; has no-ccache && USE_CC=0
 STAGE=boot; STAGE_T=$(date +%s); TIMES=()
 STATUS=failed; RC=1; DONE=0; CACHE_HIT=0; CACHE_PID=; PUSH_PID=
 CC_SRC=empty; CC_RESTORE_PID=; CC_PID=; CC_T0=   # CC_SRC: empty restoring restored failed
-KMODE=; KERNEL_PID=; K_REL=; K_VSHA=; K_DSHA=; K_DIFF=; K_FUZZ=   # KMODE: prebuilt building built failed
+KMODE=; KERNEL_PID=; K_REL=; K_SRC=; K_VSHA=; K_DSHA=; K_DIFF=; K_FUZZ=   # KMODE: prebuilt building built failed
 GMODE=; G_VER=; G_ESHA=; G_FSHA=   # gk3boot; GMODE as KMODE
 BUILD_UTC=; SPL=
 mkdir -p "$STATE"
@@ -92,7 +92,7 @@ write_result() {
     GK3_NAME=$NAME GK3_ZONE=$ZONE GK3_MACHINE=$MACHINE GK3_COMMIT=$COMMIT \
     GK3_FLAGS=$FLAGS GK3_STATUS=$STATUS GK3_RC=$RC GK3_FAILED_STAGE=$1 \
     GK3_CACHE_HIT=$CACHE_HIT GK3_BUILD_UTC=$BUILD_UTC GK3_SPL=$SPL GK3_RELEASE=$GH_RELEASE \
-    GK3_CCACHE=$USE_CC GK3_CC_SRC=$CC_SRC GK3_KMODE=$KMODE GK3_K_REL=$K_REL \
+    GK3_CCACHE=$USE_CC GK3_CC_SRC=$CC_SRC GK3_KMODE=$KMODE GK3_K_REL=$K_REL GK3_K_SRC=$K_SRC \
     GK3_K_VSHA=$K_VSHA GK3_K_DSHA=$K_DSHA GK3_K_DIFF=$K_DIFF GK3_K_FUZZ=$K_FUZZ \
     GK3_GMODE=$GMODE GK3_G_VER=$G_VER GK3_G_ESHA=$G_ESHA GK3_G_FSHA=$G_FSHA \
     GK3_INPUTS=$([ -n "$INPUTS" ] && basename "$INPUTS" .tar.zst) \
@@ -127,6 +127,7 @@ if os.path.exists(p):
               size_gib=round(s.get("cache_size_kibibyte", 0) / 2**20, 2),
               files=s.get("files_in_cache", 0))
 kern = {"source": e["GK3_KMODE"] or None, "release": e["GK3_K_REL"] or None,
+        "tree": e["GK3_K_SRC"] or None,
         "vmlinuz_sha256": e["GK3_K_VSHA"] or None, "dtb_sha256": e["GK3_K_DSHA"] or None,
         "config_diff_lines": int(e["GK3_K_DIFF"]) if e["GK3_K_DIFF"].isdigit() else None,
         "patch_fuzz": int(e["GK3_K_FUZZ"]) if e["GK3_K_FUZZ"].isdigit() else None}
@@ -242,7 +243,8 @@ if ! command -v gcloud >/dev/null; then
 fi
 # AOSP/LineageOS host packages, plus what the gaokun-android scripts check for:
 # meson/ninja/pkg-config/ply/yaml/libyaml (libcamera generation), cabextract
-# (fetch-denoise-blobs.py), python3 >= 3.11 (Mesa regeneration).
+# (fetch-denoise-blobs.py), python3 >= 3.11 (Mesa regeneration), libclang (bindgen
+# for the kernel's Rust code, build-kernel.sh).
 # no-ccache leaves ccache out: crDroid's envsetup.sh enables it whenever it is
 # installed.
 EXTRA_PKGS=()
@@ -253,7 +255,7 @@ EXTRA_PKGS=()
     libncurses-dev lib32ncurses-dev libssl-dev libelf-dev dwarves libxml2 libxml2-utils \
     xsltproc squashfs-tools imagemagick fontconfig python3 python-is-python3 \
     python3-yaml python3-ply python3-jinja2 meson ninja-build pkg-config libyaml-dev \
-    cabextract >/dev/null
+    cabextract libclang-dev >/dev/null
 curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
 chmod 755 /usr/local/bin/repo
 git config --global user.name Akisaira
@@ -419,13 +421,15 @@ if [ -n "$KERNEL_PID" ]; then
     T0=$(date +%s)
     if ! wait "$KERNEL_PID"; then
         KMODE=failed
-        tail -n 40 "$W/kernel.log"
+        # The tails of the gaokun-android scripts' logs in it are not ASCII.
+        tail -n 40 "$W/kernel.log" | LC_ALL=C sed 's/[^[:print:][:space:]]/?/g'
         die "kernel build failed (kernel-logs.tar.zst)"
     fi
     KMODE=built
-    grep -a -E '^(== |config differs|[<>] CONFIG_|patch queue|WARNING|  [^ ]+\.patch$|compiler warnings|ReSukiSU |KERNEL_)' "$W/kernel.log"
+    grep -a -E '^(recipe: |== |rustc |bindgen |tree |config differs|config generated|[<>] CONFIG_|patch queue|WARNING|  [^ ]+\.patch$|compiler warnings|ReSukiSU |BakaSU |KERNEL_)' "$W/kernel.log"
     echo "kernel: waited $(( $(date +%s) - T0 )) s"
     K_REL=$(sed -n 's/^KERNEL_RELEASE=//p' "$W/kernel.log")
+    K_SRC=$(sed -n 's/^KERNEL_SOURCE=//p' "$W/kernel.log")
     K_DIFF=$(sed -n 's/^KERNEL_CONFIG_DIFF=//p' "$W/kernel.log")
     K_FUZZ=$(sed -n 's/^KERNEL_PATCH_FUZZ=//p' "$W/kernel.log")
 fi

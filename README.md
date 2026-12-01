@@ -82,7 +82,10 @@ Spot实例被回收时，`result.json`的状态为`preempted`，重新发起构�
 
 ### 内核
 
-ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，方法与gaokun-android的`docs/BUILDING.zh-CN.md`相同。所需的输入在预置文件包的`kernel/`中：主线stable与交叉编译器的地址和校验值（`recipe.env`）、linux-gaokun-buildbot的补丁（`base-patches/`），以及配置起点`config-base.gz`。编译时依次核对编译器、主线提交与buildbot层的树哈希，再打上gaokun-android的补丁与ReSukiSU，以`config-base.gz`为起点运行`kernel-config-android.sh`（其断言必须全部通过）。最终配置与起点的差异打印在日志中；需要模糊匹配才能应用的补丁会给出警告。
+ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，方法与gaokun-android的`docs/BUILDING.zh-CN.md`相同。交叉编译器的地址和校验值来自预置文件包的`kernel/recipe.env`。具体流程取决于该提交：
+
+- 含`scripts/kernel-prepare.sh`的提交（Linux 7.4起）：由该脚本按`scripts/kernel-source.conf`取得gaokun3-dev/linux的标签与对应的gaokun3-dev/linux-patches提交，接入BakaSU，并从`gaokun3_defconfig`起运行linux-patches中的配置脚本（其断言必须全部通过）。7.4的binder只有Rust实现，因此构建实例另行安装固定版本的Rust与bindgen（版本见`vm/build-kernel.sh`）。
+- 此前的提交：`recipe.env`中另有主线stable的地址和校验值，`kernel/`中另有linux-gaokun-buildbot的补丁（`base-patches/`）与配置起点`config-base.gz`。编译时依次核对编译器、主线提交与buildbot层的树哈希，再打上gaokun-android的补丁与ReSukiSU，以`config-base.gz`为起点运行`kernel-config-android.sh`（其断言必须全部通过）。最终配置与起点的差异打印在日志中；需要模糊匹配才能应用的补丁会给出警告。
 
 ### 统一启动入口
 
