@@ -455,7 +455,7 @@ cmd_ci() {
     name=gk3b-$(date -u +%y%m%d-%H%M)-${sha:0:7}
     DRAFT_ID=$(gh api -X POST "repos/$GK3C_GH_REPO/releases" -f tag_name="$name" \
         -f target_commitish="$GITHUB_SHA" -f name="$name" -f body="Building." \
-        -F draft=true -F prerelease=true --jq .id) || die "cannot create the draft release"
+        -F draft=true --jq .id) || die "cannot create the draft release"
     rel_url=https://api.github.com/repos/$GK3C_GH_REPO/releases/$DRAFT_ID
     say "draft release $name"
 
@@ -550,27 +550,29 @@ cmd_ci_gk3boot() {
     say "gk3boot $(head -n 1 "$out/version" | tr -cd 'A-Za-z0-9._+-') built in $((SECONDS - t0)) s"
 }
 
-# finish_release ID NAME SHA REF PUBLISH: notes, title, and publication. Runs
+# finish_release ID NAME SHA REF PUBLISH: title, notes, and publication. Runs
 # with errexit off (called from an if), so every step checks for itself.
 finish_release() {
-    local id=$1 name=$2 sha=$3 ref=$4 publish=$5 prev
-    # The previous published build, for the list of merged pull requests: the
-    # marker is the last line of its notes. Without it the list is left out.
-    prev=$(gh api "repos/$GK3C_GH_REPO/releases?per_page=50" --jq '[.[] | select(.draft | not)][0].body // ""' \
-        | tr -d '\r' | sed -n 's/^<!-- gk3-commit: \([0-9a-f]\{40\}\) -->$/\1/p' | tail -n 1)
-    git -C "$GK3C_REPO" cat-file -e "${prev:-0}^{commit}" 2>/dev/null || prev=
-    python3 -I "$HERE/release-notes.py" "$TMP/result.json" "$GK3C_REPO" "$GK3C_SRC_REPO" "$sha" "$ref" \
-        "${prev:-}" "$publish" "$GK3C_SRC_BRANCH" "$GITHUB_SERVER_URL/$GK3C_GH_REPO/actions/runs/$GITHUB_RUN_ID" \
+    local id=$1 name=$2 sha=$3 ref=$4 publish=$5 branch
+    # The branch shown is REF when it names a branch of the source repository;
+    # a tag, a commit or a local label shows as the source branch when the
+    # commit is on it.
+    branch=$ref
+    if ! git -C "$GK3C_REPO" rev-parse --verify --quiet "refs/remotes/origin/$ref" >/dev/null \
+            && [ "$publish" = 1 ]; then
+        branch=$GK3C_SRC_BRANCH
+    fi
+    python3 -I "$HERE/release-notes.py" "$TMP/result.json" "$GK3C_SRC_REPO" "$sha" "$branch" \
         "$TMP/title" > "$TMP/notes.md" || return 1
     # Every edit of a draft repeats tag_name: GitHub resets a draft's tag to
     # "untagged-..." when an update leaves it out, and publishing then creates
     # that tag (which immutable releases keep for good).
     gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F body=@"$TMP/notes.md" \
-        -f name="$(cat "$TMP/title")" -F prerelease=true -f make_latest=false >/dev/null || return 1
+        -f name="$(cat "$TMP/title")" >/dev/null || return 1
     if [ "$publish" = 1 ]; then
         local tag
-        tag=$(gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F draft=false --jq .tag_name) \
-            || return 1
+        tag=$(gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F draft=false \
+            -f make_latest=true --jq .tag_name) || return 1
         [ "$tag" = "$name" ] || { echo "error: the release was published with tag $tag instead of $name" >&2; return 1; }
         say "published $GITHUB_SERVER_URL/$GK3C_GH_REPO/releases/tag/$name"
     else

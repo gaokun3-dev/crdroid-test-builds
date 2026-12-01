@@ -4,7 +4,7 @@
 
 ## 下载与安装
 
-每个测试构建是Releases页中的一个预发布版本，标签与构建实例同名（`gk3b-<年月日>-<时分>-<提交>`，UTC）。说明中列出构建所用的gaokun-android提交、自上一个测试构建以来合并的PR、各文件的SHA256，并附有完整的构建日志`build.log`。
+每个测试构建是Releases页中的一个版本，名称为`<提交>@<分支>`，标签与构建实例同名（`gk3b-<年月日>-<时分>-<提交>`，UTC）。说明中列出构建所用的gaokun-android提交、分支与安全补丁级别。附件中包括完整的构建日志`build.log`，各文件的SHA256见`SHA256SUMS`。
 
 - `crDroidAndroid-*.zip`：OTA包。在"设置 → 系统 → 系统更新"中使用"安装本地更新"即可安装，参见gaokun-android安装说明的[系统更新](https://github.com/gaokun3-dev/gaokun-android/blob/dev/docs/INSTALL.zh-CN.md#系统更新)一节。
 - `boot.img`、`gaokun3.json`、`system-build.prop`、`vendor-build.prop`、`crdroid-manifest.xml`（crDroid各项目的确切版本）、`SHA256SUMS`。
@@ -27,7 +27,7 @@
 
 同一时间只运行一个构建。已有构建在运行时，新发起的构建会排队等待；排队中的构建只保留最新的一个，更早排队的会被取消。
 
-只有已合入`dev`的提交会发布为预发布版本；其他提交（例如尚未推送的本地分支）的构建保留为草稿，仅仓库成员可见。Actions的运行日志是公开的：草稿构建的日志中只显示提交的SHA与各阶段的起止时间，不显示提交说明与编译输出，完整日志只附在草稿中。
+只有已合入`dev`的提交会发布；其他提交（例如尚未推送的本地分支）的构建保留为草稿，仅仓库成员可见。Actions的运行日志是公开的：草稿构建的日志中只显示提交的SHA与各阶段的起止时间，不显示提交说明与编译输出，完整日志只附在草稿中。
 
 构建选项：`--no-ccache`（不使用ccache，GCS中的缓存保持不变）、`--prebuilt-kernel`（不编译内核，改用预置文件包中的`prebuilt-boot/`）、`--prebuilt-gk3boot`（不编译统一启动入口，改用预置文件包中的`prebuilt-gk3boot/`）、`--on-demand`（改用按需实例）、`--keep-on-fail`（构建失败时保留实例以便排查，6小时上限仍然生效）、`--version STR`（设置`GK3_VERSION`）、`--inputs NAME`（指定预置文件包）、`--zone ZONE`（只尝试该可用区）。
 
@@ -52,7 +52,7 @@ GitHub Actions（手动发起）
   ├─ 创建草稿Release
   ├─ 启动构建实例，交给它本次运行的GITHUB_TOKEN（对本仓库有写权限，运行结束即失效）
   ├─ 跟踪构建日志，约1小时
-  └─ 核对产物，写入说明，发布预发布版本；构建失败或运行被取消时，删除构建实例与草稿
+  └─ 核对产物，写入说明，发布Release；构建失败或运行被取消时，删除构建实例与草稿
 
 GitHub Actions的arm64运行器（同一次运行中的另一个job，与上面同时进行）
   └─ 从同一提交编译统一启动入口，放入缓存桶，供构建实例取用

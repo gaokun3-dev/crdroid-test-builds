@@ -1,5 +1,5 @@
 # Builds crDroid for gaokun3 on a GCE build VM and publishes the artifacts as
-# a prerelease of this repository (see README.md). Manual runs only.
+# a release of this repository (see README.md). Manual runs only.
 name: Build
 
 run-name: Build ${{ inputs.ref }}${{ inputs.commit && format(' ({0})', inputs.commit) || '' }}
