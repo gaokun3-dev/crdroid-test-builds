@@ -103,6 +103,11 @@ def main():
                    % (k.get("release"), fuzz_text, k.get("config_diff_lines")))
     elif k.get("source") == "prebuilt":
         out.append("- 内核：使用预置文件包中的内核")
+    g = r.get("gk3boot") or {}
+    if g.get("source") == "built":
+        out.append("- 统一启动入口：%s，由构建机从同一提交编译" % g.get("version"))
+    elif g.get("source") == "prebuilt":
+        out.append("- 统一启动入口：%s，使用预置文件包中的版本" % g.get("version"))
     if r.get("inputs"):
         out.append("- 预置文件包：%s" % r["inputs"])
     timings = dict((s, n) for s, n in r.get("timings") or [])

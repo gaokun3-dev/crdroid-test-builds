@@ -13,13 +13,15 @@
 #   gk3-gh-release API URL of the (draft) GitHub release that takes the artifacts
 #   gk3-gh-token   GitHub token that may upload to it: the token of the workflow
 #                  run that started this VM, valid only while that run lasts
-#   gk3-flags      space-separated: keep-on-fail spot no-ccache prebuilt-kernel
+#   gk3-flags      space-separated: keep-on-fail spot no-ccache prebuilt-kernel prebuilt-gk3boot
 #   gk3-version    optional GK3_VERSION (ro.vendor.gaokun3.version)
 #
 # The recipe follows gaokun-android docs/BUILDING.zh-CN.md, plus the Mesa
 # regeneration from docs/dev/mesa-a17.md. The kernel and DTB are built here
 # from the same gaokun-android commit (build-kernel.sh, recipe in kernel/ of
-# the inputs bundle) unless prebuilt-kernel is set. Output is plain ASCII.
+# the inputs bundle) unless prebuilt-kernel is set; gk3boot.efi and fastboot.img
+# with gaokun-android's scripts/gk3boot/build-prebuilt.sh (arm64 containers under
+# qemu-user) unless prebuilt-gk3boot is set. Output is plain ASCII.
 
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
@@ -68,6 +70,7 @@ STAGE=boot; STAGE_T=$(date +%s); TIMES=()
 STATUS=failed; RC=1; DONE=0; CACHE_HIT=0; CACHE_PID=; PUSH_PID=
 CC_SRC=empty; CC_RESTORE_PID=; CC_PID=; CC_T0=   # CC_SRC: empty restoring restored failed
 KMODE=; KERNEL_PID=; K_REL=; K_VSHA=; K_DSHA=; K_DIFF=; K_FUZZ=   # KMODE: prebuilt building built failed
+GMODE=; GK3B_PID=; G_VER=; G_ESHA=; G_FSHA=   # gk3boot; GMODE as KMODE
 BUILD_UTC=; SPL=
 mkdir -p "$STATE"
 
@@ -87,6 +90,7 @@ write_result() {
     GK3_CACHE_HIT=$CACHE_HIT GK3_BUILD_UTC=$BUILD_UTC GK3_SPL=$SPL GK3_RELEASE=$GH_RELEASE \
     GK3_CCACHE=$USE_CC GK3_CC_SRC=$CC_SRC GK3_KMODE=$KMODE GK3_K_REL=$K_REL \
     GK3_K_VSHA=$K_VSHA GK3_K_DSHA=$K_DSHA GK3_K_DIFF=$K_DIFF GK3_K_FUZZ=$K_FUZZ \
+    GK3_GMODE=$GMODE GK3_G_VER=$G_VER GK3_G_ESHA=$G_ESHA GK3_G_FSHA=$G_FSHA \
     GK3_INPUTS=$([ -n "$INPUTS" ] && basename "$INPUTS" .tar.zst) \
     GK3_STATE=$STATE python3 -I - > "$STATE/result.json" <<'PY'
 import json, os
@@ -122,6 +126,8 @@ kern = {"source": e["GK3_KMODE"] or None, "release": e["GK3_K_REL"] or None,
         "vmlinuz_sha256": e["GK3_K_VSHA"] or None, "dtb_sha256": e["GK3_K_DSHA"] or None,
         "config_diff_lines": int(e["GK3_K_DIFF"]) if e["GK3_K_DIFF"].isdigit() else None,
         "patch_fuzz": int(e["GK3_K_FUZZ"]) if e["GK3_K_FUZZ"].isdigit() else None}
+gk3b = {"source": e["GK3_GMODE"] or None, "version": e["GK3_G_VER"] or None,
+        "efi_sha256": e["GK3_G_ESHA"] or None, "fastboot_sha256": e["GK3_G_FSHA"] or None}
 print(json.dumps({
     "name": e["GK3_NAME"], "zone": e["GK3_ZONE"], "machine": e["GK3_MACHINE"],
     "commit": e["GK3_COMMIT"], "flags": e["GK3_FLAGS"].split(),
@@ -130,7 +136,7 @@ print(json.dumps({
     "repo_cache_hit": e["GK3_CACHE_HIT"] == "1",
     "build_utc": e["GK3_BUILD_UTC"] or None, "security_patch": e["GK3_SPL"] or None,
     "release": e["GK3_RELEASE"] or None,
-    "inputs": e["GK3_INPUTS"] or None, "ccache": cc, "kernel": kern,
+    "inputs": e["GK3_INPUTS"] or None, "ccache": cc, "kernel": kern, "gk3boot": gk3b,
     "timings": timings, "files": files,
 }, indent=1))
 PY
@@ -167,6 +173,13 @@ finish() {
     if [ "$KMODE" = building ] && kill -0 "$KERNEL_PID" 2>/dev/null; then
         kill -- -"$KERNEL_PID" 2>/dev/null; sleep 2
     fi
+    # The same for the gk3boot build; its containers run under the docker daemon,
+    # not in the job's process group.
+    if [ "$GMODE" = building ] && kill -0 "$GK3B_PID" 2>/dev/null; then
+        kill -- -"$GK3B_PID" 2>/dev/null; sleep 2
+        docker ps -q 2>/dev/null | xargs -r docker kill >/dev/null 2>&1
+    fi
+    [ -f "$W/gk3boot.log" ] && gcloud storage cp -q "$W/gk3boot.log" "$LOGS/gk3boot.log"
     if [ -d "$W/kernel" ]; then
         ( cd "$W" && tar -cf "$W/kernel-logs.tar" kernel.log $(ls kernel/*.log kernel/config-diff.txt kernel/kernel-config.txt 2>/dev/null) )
         # tar exits 1 when a file changed while it was read; the archive is still usable.
@@ -236,6 +249,8 @@ fi
 # installed.
 EXTRA_PKGS=()
 [ "$USE_CC" = 1 ] && EXTRA_PKGS+=(ccache)
+# gk3boot: its build images are arm64 and run under qemu-user (binfmt).
+has prebuilt-gk3boot || EXTRA_PKGS+=(docker.io qemu-user-static)
 "${APT[@]}" install --no-install-recommends "${EXTRA_PKGS[@]}" \
     mdadm git git-lfs gnupg curl rsync zip unzip zstd lz4 lzop patch bc bison flex gperf \
     build-essential g++-multilib gcc-multilib lib32readline-dev lib32z1-dev zlib1g-dev \
@@ -291,6 +306,24 @@ git init -q "$G"
 git -C "$G" fetch -q "$W/src.bundle" '+refs/*:refs/bundle/*'
 git -C "$G" checkout -q --detach "$COMMIT"
 echo "gaokun-android: $(git -C "$G" log -1 --format='%h %cs %s')"
+
+# gk3boot needs only the checkout: build it behind the later stages and wait for
+# it right before the prebuilts check. Commits before build-prebuilt.sh use the
+# inputs bundle's prebuilt-gk3boot.
+if has prebuilt-gk3boot; then
+    GMODE=prebuilt
+    echo "gk3boot: using prebuilt-gk3boot from the inputs bundle (prebuilt-gk3boot)"
+elif [ -f "$G/scripts/gk3boot/build-prebuilt.sh" ]; then
+    [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || systemctl restart systemd-binfmt
+    [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || die "qemu-aarch64 is not registered with binfmt_misc"
+    GMODE=building
+    echo "gk3boot: building in the background (gk3boot.log)"
+    setsid nice -n 5 bash "$G/scripts/gk3boot/build-prebuilt.sh" "$W/gk3boot" > "$W/gk3boot.log" 2>&1 &
+    GK3B_PID=$!
+else
+    GMODE=prebuilt
+    echo "WARNING: this commit has no scripts/gk3boot/build-prebuilt.sh; using the inputs bundle's prebuilt-gk3boot"
+fi
 
 stage inputs
 # Resolved here: only this VM's account may read the inputs bucket.
@@ -413,6 +446,28 @@ fi
 K_VSHA=$(sha256sum "$PB/vmlinuz.efi" | cut -d' ' -f1)
 K_DSHA=$(sha256sum "${DTBS[0]}" | cut -d' ' -f1)
 echo "kernel ($KMODE): vmlinuz.efi $K_VSHA, $(basename "${DTBS[0]}") $K_DSHA"
+
+# ---------------------------------------------------------------- gk3boot
+stage gk3boot
+PG=$SRC/device/huawei/gaokun3/prebuilt-gk3boot
+if [ -n "$GK3B_PID" ]; then
+    T0=$(date +%s)
+    if ! wait "$GK3B_PID"; then
+        GMODE=failed
+        # The script's own messages are Chinese; this log stays ASCII (the full
+        # log is uploaded as gk3boot.log).
+        tail -n 40 "$W/gk3boot.log" | LC_ALL=C sed 's/[^[:print:][:space:]]/?/g'
+        die "gk3boot build failed (gk3boot.log)"
+    fi
+    GMODE=built
+    echo "gk3boot: waited $(( $(date +%s) - T0 )) s"
+    mkdir -p "$PG"
+    cp "$W/gk3boot/gk3boot.efi" "$W/gk3boot/fastboot.img" "$W/gk3boot/version" "$PG/"
+fi
+G_VER=$(head -n 1 "$PG/version" | tr -d '\r\n')
+G_ESHA=$(sha256sum "$PG/gk3boot.efi" | cut -d' ' -f1)
+G_FSHA=$(sha256sum "$PG/fastboot.img" | cut -d' ' -f1)
+echo "gk3boot ($GMODE): version $G_VER, gk3boot.efi $G_ESHA, fastboot.img $G_FSHA"
 bash /opt/gk3/check-set.sh "$SRC/device/huawei/gaokun3" "$G" || die "prebuilts check failed"
 
 # ---------------------------------------------------------------- ccache

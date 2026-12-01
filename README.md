@@ -29,7 +29,7 @@
 
 只有已合入`dev`的提交会发布为预发布版本；其他提交（例如尚未推送的本地分支）的构建保留为草稿，仅仓库成员可见。Actions的运行日志是公开的：草稿构建的日志中只显示提交的SHA与各阶段的起止时间，不显示提交说明与编译输出，完整日志只附在草稿中。
 
-构建选项：`--no-ccache`（不使用ccache，GCS中的缓存保持不变）、`--prebuilt-kernel`（不编译内核，改用预置文件包中的`prebuilt-boot/`）、`--on-demand`（改用按需实例）、`--keep-on-fail`（构建失败时保留实例以便排查，6小时上限仍然生效）、`--version STR`（设置`GK3_VERSION`）、`--inputs NAME`（指定预置文件包）、`--zone ZONE`（只尝试该可用区）。
+构建选项：`--no-ccache`（不使用ccache，GCS中的缓存保持不变）、`--prebuilt-kernel`（不编译内核，改用预置文件包中的`prebuilt-boot/`）、`--prebuilt-gk3boot`（不编译统一启动入口，改用预置文件包中的`prebuilt-gk3boot/`）、`--on-demand`（改用按需实例）、`--keep-on-fail`（构建失败时保留实例以便排查，6小时上限仍然生效）、`--version STR`（设置`GK3_VERSION`）、`--inputs NAME`（指定预置文件包）、`--zone ZONE`（只尝试该可用区）。
 
 维护者也可以在本机发起构建，例如构建尚未推送的分支。本机需要已登录的`gcloud`与`gh`，以及gaokun-android的检出：放在本仓库旁边（与本仓库同级），或上一级目录中，也可以用环境变量`GK3C_REPO`指定。
 
@@ -65,20 +65,25 @@ GitHub Actions（手动发起）
 
 1. `packages`：安装构建依赖、`repo`与ccache。
 2. `disks`：将本地SSD组成RAID0，挂载于`/build`。
-3. `gaokun-android`：从源码包检出指定提交。
+3. `gaokun-android`：从源码包检出指定提交。提交中有`scripts/gk3boot/build-prebuilt.sh`且未使用`--prebuilt-gk3boot`时，随即在后台编译统一启动入口（`gk3boot.efi`与`fastboot.img`），与后面的阶段同时进行。
 4. `inputs`：取回预置文件包并校验SHA256。包中有内核配方且未使用`--prebuilt-kernel`时，随即在后台编译内核与DTB（`vm/build-kernel.sh`），与后面的阶段同时进行。
 5. `repo-restore` / `repo-sync`：并行取回`.repo`缓存的8个分片，再执行`repo sync`。缓存不存在、取回失败或超过7天时，在构建期间以最低优先级上传新的一组分片，全部上传完成后才切换。
 6. `tree`：复制设备树、预置文件和`tools/gk3boot/core`，运行`crdroid-tree-fixes.py`、`setup-libcamera-tree.sh`和Mesa的`regen.sh`。
-7. `kernel`：等待内核编译完成（失败时整个构建失败，不会退回预置的内核），替换`prebuilt-boot/`中的内核与DTB，然后运行`vm/check-set.sh`检查预置文件。
-8. `ccache-restore`：等待ccache取回完成。
-9. `build`：`lunch lineage_gaokun3-cp2a-userdebug`后，在同一次调用中执行`m bacon superimage`。ccache上限20 GB，与crDroid的默认设置一样不启用direct mode，以免沿用过期的编译结果。本次新增了缓存条目时，在后台上传新的缓存。
-10. `collect` / `upload`：收集OTA包、`boot.img`、`gaokun3.json`、`build.prop`与仓库清单，上传至草稿Release（`vm/gh-upload.py`）。
+7. `kernel`：等待内核编译完成（失败时整个构建失败，不会退回预置的内核），替换`prebuilt-boot/`中的内核与DTB。
+8. `gk3boot`：等待统一启动入口编译完成（失败时整个构建失败），替换`prebuilt-gk3boot/`中的三个文件，然后运行`vm/check-set.sh`检查预置文件。
+9. `ccache-restore`：等待ccache取回完成。
+10. `build`：`lunch lineage_gaokun3-cp2a-userdebug`后，在同一次调用中执行`m bacon superimage`。ccache上限20 GB，与crDroid的默认设置一样不启用direct mode，以免沿用过期的编译结果。本次新增了缓存条目时，在后台上传新的缓存。
+11. `collect` / `upload`：收集OTA包、`boot.img`、`gaokun3.json`、`build.prop`与仓库清单，上传至草稿Release（`vm/gh-upload.py`）。
 
 Spot实例被回收时，`result.json`的状态为`preempted`，重新发起构建即可。实例自行删除失败时会关机，此时`gk3cloud status`会列出该实例，请用`gk3cloud kill`删除。
 
 ### 内核
 
 ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，方法与gaokun-android的`docs/BUILDING.zh-CN.md`相同。所需的输入在预置文件包的`kernel/`中：主线stable与交叉编译器的地址和校验值（`recipe.env`）、linux-gaokun-buildbot的补丁（`base-patches/`），以及配置起点`config-base.gz`。编译时依次核对编译器、主线提交与buildbot层的树哈希，再打上gaokun-android的补丁与ReSukiSU，以`config-base.gz`为起点运行`kernel-config-android.sh`（其断言必须全部通过）。最终配置与起点的差异打印在日志中；需要模糊匹配才能应用的补丁会给出警告。
+
+### 统一启动入口
+
+`prebuilt-gk3boot/`中的`gk3boot.efi`、`fastboot.img`与`version`同样由构建实例从同一提交编译：运行gaokun-android的`scripts/gk3boot/build-prebuilt.sh`，先跑主机单测，再在arm64容器里编出两份产物（构建实例是x86_64，经qemu-user模拟运行）。版本串按进入产物的源码最近一次改动所在的提交生成，源码不变时版本与产物都不变，OTA不会在ESP上多出新的版本目录。早于该脚本的提交，以及使用`--prebuilt-gk3boot`时，改用预置文件包中的版本。
 
 ## 私有输入与存储
 
@@ -88,7 +93,7 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，方
 |---|---|---|
 | `gs://<项目>-gk3-inputs` | 预置文件包（`prebuilts/<名称>.tar.zst`，含内核配方`kernel/`），`prebuilts/CURRENT`记录当前使用的包 | 长期 |
 | `gs://<项目>-gk3-cache` | `.repo`缓存（8个分片）、ccache（`ccache/ccache.tar`）、每次构建的源码包（`src/<提交>.bundle`） | 缓存长期，源码包30天 |
-| `gs://<项目>-gk3-logs` | 每次构建一个目录（以实例名命名）：`build.log`、`result.json`、`error.log`、`soong.log`、`ninja_log.zst`、`kernel-logs.tar.zst`，失败时另有`m.log.zst`与`repo-sync.log.zst` | 30天 |
+| `gs://<项目>-gk3-logs` | 每次构建一个目录（以实例名命名）：`build.log`、`result.json`、`error.log`、`soong.log`、`ninja_log.zst`、`kernel-logs.tar.zst`、`gk3boot.log`，失败时另有`m.log.zst`与`repo-sync.log.zst` | 30天 |
 | 本仓库的Releases | 产物 | 长期 |
 
 ## 安全

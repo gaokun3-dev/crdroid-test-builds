@@ -10,6 +10,7 @@
 #       --keep-on-fail   keep the VM after a failed build (max-run-duration still applies)
 #       --no-ccache      build without ccache; the cache in GCS is left untouched
 #       --prebuilt-kernel  use the inputs bundle's prebuilt-boot instead of building the kernel
+#       --prebuilt-gk3boot use the inputs bundle's prebuilt-gk3boot instead of building gk3boot
 #       --version STR    set GK3_VERSION (ro.vendor.gaokun3.version)
 #       --inputs NAME    prebuilts bundle name (default: the last one uploaded)
 #       --zone ZONE      try only this zone
@@ -211,13 +212,14 @@ b64() { base64 -w0 "$1"; }
 # (the options again, for the workflow). Values are checked here because the
 # workflow passes them on from its free-text input.
 parse_build_opts() {
-    O_SPOT=1; O_KEEP=0; O_CCACHE=1; O_PKERNEL=0; O_VERSION=; O_INPUTS=; O_ZONES=$GK3C_ZONES; FWD=()
+    O_SPOT=1; O_KEEP=0; O_CCACHE=1; O_PKERNEL=0; O_PGK3BOOT=0; O_VERSION=; O_INPUTS=; O_ZONES=$GK3C_ZONES; FWD=()
     while [ $# -gt 0 ]; do
         case $1 in
             --on-demand) O_SPOT=0 ;;
             --keep-on-fail) O_KEEP=1 ;;
             --no-ccache) O_CCACHE=0 ;;
             --prebuilt-kernel) O_PKERNEL=1 ;;
+            --prebuilt-gk3boot) O_PGK3BOOT=1 ;;
             --version) O_VERSION=${2:?--version needs a value}
                 [[ $O_VERSION =~ ^[A-Za-z0-9._+-]+$ ]] || die "--version: only [A-Za-z0-9._+-]"
                 FWD+=("$1"); shift ;;
@@ -283,6 +285,7 @@ start_vm() {
     [ "$O_SPOT" = 1 ] && flags+=" spot"
     [ "$O_CCACHE" = 0 ] && flags+=" no-ccache"
     [ "$O_PKERNEL" = 1 ] && flags+=" prebuilt-kernel"
+    [ "$O_PGK3BOOT" = 1 ] && flags+=" prebuilt-gk3boot"
     {
         echo '#cloud-config'
         echo 'write_files:'
@@ -611,6 +614,16 @@ elif ks == "failed":
     print("kernel: build failed (kernel-logs.tar.zst in the logs bucket)")
 elif ks == "building":
     print("kernel: the run ended before the kernel build was used")
+g = r.get("gk3boot") or {}
+gs = g.get("source")
+if gs in ("built", "prebuilt"):
+    print("gk3boot: %s %s, gk3boot.efi %s, fastboot.img %s" % (
+        "built" if gs == "built" else "prebuilt from the inputs bundle", g.get("version"),
+        (g.get("efi_sha256") or "?")[:12], (g.get("fastboot_sha256") or "?")[:12]))
+elif gs == "failed":
+    print("gk3boot: build failed (gk3boot.log in the logs bucket)")
+elif gs == "building":
+    print("gk3boot: the run ended before the gk3boot build was used")
 if r.get("inputs"):
     print("inputs: %s" % r["inputs"])
 if r.get("release"):
