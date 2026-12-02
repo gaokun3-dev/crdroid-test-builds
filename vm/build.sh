@@ -22,8 +22,10 @@
 # regeneration from docs/dev/mesa-a17.md. The kernel and DTB are built here
 # from the same gaokun-android commit (build-kernel.sh, recipe in kernel/ of
 # the inputs bundle) unless prebuilt-kernel is set; gk3boot.efi and fastboot.img
-# come from the workflow's arm64 job (gk3cloud ci-gk3boot), which builds them
-# from the same commit, unless prebuilt-gk3boot is set. Output is plain ASCII.
+# come from the gk3boot release pinned in prebuilt-gk3boot/gk3boot.lock, or, for
+# commits from before the gk3boot repository, from the workflow's arm64 job
+# (gk3cloud ci-gk3boot), which builds them from the same commit, unless
+# prebuilt-gk3boot is set (ignored for commits with the lock). Output is plain ASCII.
 
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
@@ -305,10 +307,17 @@ git -C "$G" fetch -q "$W/src.bundle" '+refs/*:refs/bundle/*'
 git -C "$G" checkout -q --detach "$COMMIT"
 echo "gaokun-android: $(git -C "$G" log -1 --format='%h %cs %s')"
 
-# gk3boot is built by the workflow's arm64 job while this VM starts; the gk3boot
-# stage waits for it right before the prebuilts check. Commits before
-# build-prebuilt.sh use the inputs bundle's prebuilt-gk3boot (so does that job).
-if has prebuilt-gk3boot; then
+# Commits with prebuilt-gk3boot/gk3boot.lock take gk3boot from the pinned release
+# of the gk3boot repository. Older commits: gk3boot is built by the workflow's
+# arm64 job while this VM starts, and the gk3boot stage waits for it right before
+# the prebuilts check; commits before build-prebuilt.sh use the inputs bundle's
+# prebuilt-gk3boot (so does that job).
+if [ -f "$G/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock" ]; then
+    # device.mk refuses any other version, so the inputs bundle's copy cannot be used.
+    GMODE=release
+    echo "gk3boot: the release pinned in prebuilt-gk3boot/gk3boot.lock"
+    has prebuilt-gk3boot && echo "gk3boot: prebuilt-gk3boot ignored: this commit pins a gk3boot release"
+elif has prebuilt-gk3boot; then
     GMODE=prebuilt
     echo "gk3boot: using prebuilt-gk3boot from the inputs bundle (prebuilt-gk3boot)"
 elif [ -f "$G/scripts/gk3boot/build-prebuilt.sh" ]; then
@@ -388,9 +397,14 @@ rm -rf device/huawei/gaokun3
 mkdir -p device/huawei
 cp -a "$G/device/huawei/gaokun3" device/huawei/
 cp -a "$W/inputs/device/huawei/gaokun3/." device/huawei/gaokun3/
-# boot_control links libgk3core, whose sources live outside the device tree
-# (sync-device-tree.sh step 2c; tools/gk3boot/core/Android.bp).
-cp -a "$G/tools/gk3boot/core" device/huawei/gaokun3/gk3core
+# boot_control links libgk3core. Commits from before the gk3boot repository keep
+# its sources outside the device tree (tools/gk3boot/core); newer ones get it from
+# bootable/gk3boot through the local manifest.
+if [ -d "$G/tools/gk3boot/core" ]; then
+    cp -a "$G/tools/gk3boot/core" device/huawei/gaokun3/gk3core
+else
+    [ -f bootable/gk3boot/core/Android.bp ] || die "neither tools/gk3boot/core nor bootable/gk3boot is there"
+fi
 python3 "$G/scripts/crdroid-tree-fixes.py" "$SRC" || die "crdroid-tree-fixes.py failed"
 
 LC_PIN=$(sed -n 's/^PIN=\([0-9a-f]\{40\}\).*/\1/p' "$G/scripts/camera/setup-libcamera-tree.sh")
@@ -447,7 +461,10 @@ echo "kernel ($KMODE): vmlinuz.efi $K_VSHA, $(basename "${DTBS[0]}") $K_DSHA"
 # ---------------------------------------------------------------- gk3boot
 stage gk3boot
 PG=$SRC/device/huawei/gaokun3/prebuilt-gk3boot
-if [ "$GMODE" = building ]; then
+if [ "$GMODE" = release ]; then
+    # fetch-gk3boot.py also checks that the lock and the manifest pin the same commit.
+    python3 -I "$G/scripts/fetch-gk3boot.py" "$PG" || { GMODE=fetch-failed; die "cannot fetch the pinned gk3boot release"; }
+elif [ "$GMODE" = building ]; then
     T0=$(date +%s)
     # The job is usually done by now; it may also still be waiting for a runner.
     until gcloud storage cp -q "$GK3B_URL/gk3boot.tar" "$W/gk3boot.tar" 2>/dev/null; do

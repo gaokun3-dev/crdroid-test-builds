@@ -211,6 +211,7 @@ b64() { base64 -w0 "$1"; }
 #   --no-ccache        build without ccache; the cache in GCS is left untouched
 #   --prebuilt-kernel  use the inputs bundle's prebuilt-boot instead of building the kernel
 #   --prebuilt-gk3boot use the inputs bundle's prebuilt-gk3boot instead of building gk3boot
+#                      (commits that pin a gk3boot release in gk3boot.lock ignore it)
 #   --version STR      set GK3_VERSION (ro.vendor.gaokun3.version)
 #   --inputs NAME      prebuilts bundle name (default: the last one uploaded)
 #   --zone ZONE        try only this zone
@@ -448,6 +449,10 @@ cmd_ci_gk3boot() {
         return
     fi
     git -C "$GK3C_REPO" worktree add --quiet --detach "$src" "$CI_SHA"
+    if [ -f "$src/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock" ]; then
+        say "gk3boot: this commit pins a gk3boot release, which the VM downloads"
+        return
+    fi
     if [ ! -f "$src/scripts/gk3boot/build-prebuilt.sh" ]; then
         say "gk3boot: this commit has no scripts/gk3boot/build-prebuilt.sh; the VM uses the inputs bundle's prebuilt-gk3boot"
         return
@@ -579,12 +584,15 @@ elif ks == "building":
     print("kernel: the run ended before the kernel build was used")
 g = r.get("gk3boot") or {}
 gs = g.get("source")
-if gs in ("built", "prebuilt"):
+if gs in ("built", "prebuilt", "release"):
     print("gk3boot: %s %s, gk3boot.efi %s, fastboot.img %s" % (
-        "built" if gs == "built" else "prebuilt from the inputs bundle", g.get("version"),
+        {"built": "built", "prebuilt": "prebuilt from the inputs bundle",
+         "release": "pinned release"}[gs], g.get("version"),
         (g.get("efi_sha256") or "?")[:12], (g.get("fastboot_sha256") or "?")[:12]))
 elif gs == "failed":
     print("gk3boot: build failed (gk3boot.log in the logs bucket)")
+elif gs == "fetch-failed":
+    print("gk3boot: cannot fetch the pinned release (build.log)")
 elif gs == "building":
     print("gk3boot: the run ended before the gk3boot build was used")
 if r.get("inputs"):

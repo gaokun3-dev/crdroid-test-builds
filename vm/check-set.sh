@@ -36,6 +36,12 @@ fi
 v=$(head -1 prebuilt-gk3boot/version | tr -d '\r\n'); e=$(LC_ALL=C grep -ao "gk3boot-[A-Za-z0-9._+-]*" prebuilt-gk3boot/gk3boot.efi | sort -u | tr '\n' ' ')
 [ "$e" = "gk3boot-$v " ] && ok "gk3boot.efi version $v matches the embedded string" || no "gk3boot version '$v' vs '$e'"
 case "$v" in *.dirty*) no "gk3boot version is .dirty";; esac
+lock=$G/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock
+if [ -f "$lock" ]; then
+  [ "$v" = "$(sed -n 's/^version=//p' "$lock")" ] && [ "$(s prebuilt-gk3boot/gk3boot.efi)" = "$(sed -n 's/^gk3boot.efi=//p' "$lock")" ] \
+    && [ "$(s prebuilt-gk3boot/fastboot.img)" = "$(sed -n 's/^fastboot.img=//p' "$lock")" ] \
+    && ok "gk3boot $v is the release pinned in gk3boot.lock" || no "gk3boot differs from gk3boot.lock"
+fi
 fb=prebuilt-gk3boot/fastboot.img
 [ "$(head -c2 $fb | od -An -tx1 | tr -d ' \n')" = 1f8b ] && gzip -t $fb && [ "$(stat -c %s $fb)" -le 4194304 ] && ok "fastboot.img gzip, $(stat -c %s $fb) bytes" || no "fastboot.img"
 for x in $(find . -name '._*' -o -name .DS_Store); do no "junk file $x"; done

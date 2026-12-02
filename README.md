@@ -28,7 +28,7 @@
 
 只能构建已推送到gaokun-android的分支，尚未推送的提交需要先推送到一个分支。每个构建都会发布，名称中的提交与分支都可以在gaokun-android中查到；`dev`的构建标记为最新版本（Latest）。Actions的运行日志是公开的。
 
-构建选项：`--no-ccache`（不使用ccache，GCS中的缓存保持不变）、`--prebuilt-kernel`（不编译内核，改用预置文件包中的`prebuilt-boot/`）、`--prebuilt-gk3boot`（不编译统一启动入口，改用预置文件包中的`prebuilt-gk3boot/`）、`--on-demand`（改用按需实例）、`--keep-on-fail`（构建失败时保留实例以便排查，6小时上限仍然生效）、`--version STR`（设置`GK3_VERSION`）、`--inputs NAME`（指定预置文件包）、`--zone ZONE`（只尝试该可用区）。
+构建选项：`--no-ccache`（不使用ccache，GCS中的缓存保持不变）、`--prebuilt-kernel`（不编译内核，改用预置文件包中的`prebuilt-boot/`）、`--prebuilt-gk3boot`（不编译统一启动入口，改用预置文件包中的`prebuilt-gk3boot/`；钉住gk3boot release的提交忽略此选项）、`--on-demand`（改用按需实例）、`--keep-on-fail`（构建失败时保留实例以便排查，6小时上限仍然生效）、`--version STR`（设置`GK3_VERSION`）、`--inputs NAME`（指定预置文件包）、`--zone ZONE`（只尝试该可用区）。
 
 也可以用`gh`从命令行发起，效果与在网页上发起相同：
 
@@ -73,9 +73,9 @@ GitHub Actions的arm64运行器（同一次运行中的另一个job，与上面�
 3. `gaokun-android`：从源码包检出指定提交。
 4. `inputs`：取回预置文件包并校验SHA256。包中有内核配方且未使用`--prebuilt-kernel`时，随即在后台编译内核与DTB（`vm/build-kernel.sh`），与后面的阶段同时进行。
 5. `repo-restore` / `repo-sync`：并行取回`.repo`缓存的8个分片，再执行`repo sync`。缓存不存在、取回失败或超过7天时，在构建期间以最低优先级上传新的一组分片，全部上传完成后才切换。
-6. `tree`：复制设备树、预置文件和`tools/gk3boot/core`，运行`crdroid-tree-fixes.py`、`setup-libcamera-tree.sh`和Mesa的`regen.sh`。
+6. `tree`：复制设备树与预置文件（早于gk3boot仓库的提交另复制`tools/gk3boot/core`），运行`crdroid-tree-fixes.py`、`setup-libcamera-tree.sh`和Mesa的`regen.sh`。
 7. `kernel`：等待内核编译完成（失败时整个构建失败，不会退回预置的内核），替换`prebuilt-boot/`中的内核与DTB。
-8. `gk3boot`：提交中有`scripts/gk3boot/build-prebuilt.sh`且未使用`--prebuilt-gk3boot`时，等待arm64 job编译的统一启动入口（失败或40分钟内未完成时整个构建失败），校验其提交后替换`prebuilt-gk3boot/`中的三个文件。然后运行`vm/check-set.sh`检查预置文件。
+8. `gk3boot`：提交中有`prebuilt-gk3boot/gk3boot.lock`时，按它从gk3boot仓库的release下载统一启动入口；早于gk3boot仓库、有`scripts/gk3boot/build-prebuilt.sh`且未使用`--prebuilt-gk3boot`的提交，等待arm64 job编译的统一启动入口（失败或40分钟内未完成时整个构建失败），校验其提交后替换`prebuilt-gk3boot/`中的三个文件。然后运行`vm/check-set.sh`检查预置文件。
 9. `ccache-restore`：等待ccache取回完成。
 10. `build`：`lunch lineage_gaokun3-cp2a-userdebug`后，在同一次调用中执行`m bacon superimage`。ccache上限20 GB，与crDroid的默认设置一样不启用direct mode，以免沿用过期的编译结果。本次新增了缓存条目时，在后台上传新的缓存。
 11. `collect` / `upload`：收集OTA包、`boot.img`、`gaokun3.json`、`build.prop`与仓库清单，上传至草稿Release（`vm/gh-upload.py`）。
@@ -91,14 +91,16 @@ ROM中的内核与DTB由构建实例从同一个gaokun-android提交编译，方
 
 ### 统一启动入口
 
-`prebuilt-gk3boot/`中的`gk3boot.efi`、`fastboot.img`与`version`同样从同一提交编译，但不在构建实例上进行：构建镜像是arm64的，在x86_64的构建实例上只能模拟运行，要多花十几分钟。workflow中另有一个job在GitHub的arm64运行器（`ubuntu-24.04-arm`，公开仓库免费）上运行`gk3cloud ci-gk3boot`，与构建实例的前几个阶段同时进行：
+gk3boot拆分为独立仓库（[gaokun3-dev/gk3boot](https://github.com/gaokun3-dev/gk3boot)）后，gaokun-android的提交在`device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock`中钉住gk3boot的一个release：构建实例在`gk3boot`阶段用`scripts/fetch-gk3boot.py`下载`gk3boot.efi`、`fastboot.img`并校验sha256与提交，`libgk3core`由local manifest中的`bootable/gk3boot`提供；arm64 job对这些提交不做任何事。
+
+早于gk3boot仓库的提交，`prebuilt-gk3boot/`中的`gk3boot.efi`、`fastboot.img`与`version`从同一提交编译，但不在构建实例上进行：构建镜像是arm64的，在x86_64的构建实例上只能模拟运行，要多花十几分钟。workflow中另有一个job在GitHub的arm64运行器（`ubuntu-24.04-arm`，公开仓库免费）上运行`gk3cloud ci-gk3boot`，与构建实例的前几个阶段同时进行：
 
 - 运行gaokun-android的`scripts/gk3boot/build-prebuilt.sh`，先跑主机单测，再在arm64容器里编出两份产物；
 - 产物连同提交与构建日志打包为`gs://<项目>-gk3-cache/gk3boot/<提交>/gk3boot.tar`，构建实例在`gk3boot`阶段取用；
 - 同一提交已有这个文件时直接沿用，不再编译；编译失败时改为留下`failed-<运行ID>-<尝试次数>.log`，构建实例据此停止构建，并在日志中列出它的末尾；
 - 脚本自身的输出只进入这两个文件，不出现在公开的运行日志中。
 
-版本串按进入产物的源码最近一次改动所在的提交生成，源码不变时版本与产物都不变，OTA不会在ESP上多出新的版本目录。早于该脚本的提交，以及使用`--prebuilt-gk3boot`时，改用预置文件包中的版本。
+这些提交的版本串按进入产物的源码最近一次改动所在的提交生成。早于该脚本的提交，以及使用`--prebuilt-gk3boot`时，改用预置文件包中的版本。
 
 ## 私有输入与存储
 
