@@ -1,42 +1,50 @@
 #!/usr/bin/env bash
-# The assertions of gaokun-android scripts/sync-device-tree.sh (steps 2a, 2e,
-# 3, 3a-3c), run against a staged device/huawei/gaokun3 tree instead of the
-# build machine. build.sh runs it before the build.
-#   bash check-set.sh <staged device/huawei/gaokun3> <gaokun-android repo>
+# Checks of the staged inputs before the build (once the assertions of gaokun-android's
+# scripts/sync-device-tree.sh, steps 2a, 2e, 3, 3a-3c). build.sh runs it.
+#   bash check-set.sh <staged device/huawei/gaokun3> <gaokun-android repo> [<vendor/huawei/gaokun3>]
+# With the vendor repository the proprietary files are checked there (where the build takes them
+# from); without it, in the device tree as before.
 set -uo pipefail
-D=${1:?}; G=${2:?}; bad=0
+D=${1:?}; G=${2:?}; V=${3:-}; bad=0
 ok() { echo "OK   $*"; }; no() { echo "FAIL $*"; bad=1; }
 s() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 cd "$D"
-fw=$(find firmware -type f ! -name README.md ! -name fingerpr.mbn ! -name gaokun3-goodix-cfg.bin | wc -l)
-hx=$(find hexagonrpcd-root -type f ! -name README.md | wc -l)
+if [ -n "$V" ]; then
+  P=$V/proprietary/vendor; FW=$P/firmware; HX=$P/etc/hexagonrpcd-root
+  HISTEN=$P/lib64/soundfx/libhw_histen_processing.so; MIC=$P/etc/micarray/hdrec_bf_data.bin
+else
+  FW=firmware; HX=hexagonrpcd-root
+  HISTEN=effects/prebuilt/lib64/soundfx/libhw_histen_processing.so; MIC=micarray/prebuilt/hdrec_bf_data.bin
+fi
+fw=$(find "$FW" -type f ! -name README.md ! -name fingerpr.mbn ! -name gaokun3-goodix-cfg.bin | wc -l)
+hx=$(find "$HX" -type f ! -name README.md | wc -l)
 dtb=$(ls prebuilt-boot/dtb/*.dtb 2>/dev/null | wc -l)
 [ "$fw" -eq 18 ] && [ "$hx" -eq 34 ] && [ "$dtb" -eq 1 ] && [ -f prebuilt-boot/vmlinuz.efi ] \
   && ok "firmware=$fw hexagonrpcd=$hx dtb=$dtb vmlinuz.efi" || no "firmware=$fw hexagonrpcd=$hx dtb=$dtb"
 # every PRODUCT_COPY_FILES source in device.mk / fingerprint.mk under the ignored dirs exists
-miss=$(grep -ohE '\$\((LOCAL_PATH|GAOKUN3_DENOISE)\)/(firmware|hexagonrpcd-root|prebuilt-boot|denoise/prebuilt)/[^: ]+' "$G/device/huawei/gaokun3/device.mk" \
+miss=$(grep -ohE '\$\((LOCAL_PATH|GAOKUN3_DENOISE)\)/(firmware|hexagonrpcd-root|prebuilt-boot|denoise/prebuilt)/[^: ]+' "$D/device.mk" \
   | sed -E 's#\$\(LOCAL_PATH\)/##; s#\$\(GAOKUN3_DENOISE\)/#denoise/#' | grep -v "[*]" | sort -u | while read -r p; do [ -e "$p" ] || echo "$p"; done)
 [ -z "$miss" ] && ok "all PRODUCT_COPY_FILES sources in device.mk exist" || no "missing: $miss"
-[ "$(s firmware/fingerpr.mbn)" = b081543c7b6ae4360969007836747601e8c48ec48a8335a5479e45ec0e34355a ] && ok "fingerpr.mbn" || no "fingerpr.mbn"
-[ "$(s firmware/gaokun3-goodix-cfg.bin)" = 273537378e759cc19b829c6c5a3b5226da603b55f96be6bcdf9a2e66c6c26725 ] && ok "gaokun3-goodix-cfg.bin" || no "goodix cfg"
+[ "$(s "$FW/fingerpr.mbn")" = b081543c7b6ae4360969007836747601e8c48ec48a8335a5479e45ec0e34355a ] && ok "fingerpr.mbn" || no "fingerpr.mbn"
+[ "$(s "$FW/gaokun3-goodix-cfg.bin")" = 273537378e759cc19b829c6c5a3b5226da603b55f96be6bcdf9a2e66c6c26725 ] && ok "gaokun3-goodix-cfg.bin" || no "goodix cfg"
 python3 -I "$G/scripts/extract-kconfig.py" prebuilt-boot/vmlinuz.efi | grep -x 'CONFIG_GAOKUN3_FPCMD=y' >/dev/null && ok "kernel has CONFIG_GAOKUN3_FPCMD=y" || no "kernel lacks GAOKUN3_FPCMD"
-out=$(python3 -I "$G/scripts/wifi/ath11k-board-alias.py" firmware/ath11k/WCN6855/hw2.0/board-2.bin 2>&1) && ok "board-2.bin: $out" || no "board-2.bin: $out"
-[ "$(s effects/prebuilt/lib64/soundfx/libhw_histen_processing.so)" = 338b774e70feeccd7718f9d2f25c5bfddf8254ddd2623fa25a778ffcaaf38a2e ] && ok "Histen engine" || no "Histen"
-[ "$(s micarray/prebuilt/hdrec_bf_data.bin)" = 34a5fb58b694703c1db7b70f01b2cc56fc5283109ca9d3be4b8d6207a77e1654 ] && ok "micarray weights" || no "micarray"
-[ "$(s firmware/qcom/sc8280xp/HUAWEI/gaokun3/audioreach-tplg.bin)" = 8f5f040b181eab482576b8c48c2bd5d55d8c9b4dfc364bc7f067fc07e3e10765 ] && ok "topology allows four channels" || no "topology"
+out=$(python3 -I "$G/scripts/wifi/ath11k-board-alias.py" "$FW/ath11k/WCN6855/hw2.0/board-2.bin" --check 2>&1) && ok "board-2.bin: $out" || no "board-2.bin: $out"
+[ "$(s "$HISTEN")" = 338b774e70feeccd7718f9d2f25c5bfddf8254ddd2623fa25a778ffcaaf38a2e ] && ok "Histen engine" || no "Histen"
+[ "$(s "$MIC")" = 34a5fb58b694703c1db7b70f01b2cc56fc5283109ca9d3be4b8d6207a77e1654 ] && ok "micarray weights" || no "micarray"
+[ "$(s "$FW/qcom/sc8280xp/HUAWEI/gaokun3/audioreach-tplg.bin")" = 8f5f040b181eab482576b8c48c2bd5d55d8c9b4dfc364bc7f067fc07e3e10765 ] && ok "topology allows four channels" || no "topology"
 python3 -I "$G/scripts/fetch-denoise-blobs.py" --check "$D/denoise/prebuilt" >/dev/null 2>&1 && ok "denoise/prebuilt verified" || no "denoise/prebuilt"
 # face/face.mk (commits that have it): all four models present and matching the pinned hashes. face.mk
 # builds the ROM without face unlock when none is there; fail here so that it never goes missing silently.
-if [ -f "$G/device/huawei/gaokun3/face/face.mk" ]; then
-  want=$(grep -oE '[a-z0-9_]+_v68\.bin:[0-9a-f]{64}' "$G/device/huawei/gaokun3/face/face.mk" | awk -F: '{print $2 "  ./" $1}' | LC_ALL=C sort -k2)
+if [ -f "$D/face/face.mk" ]; then
+  want=$(grep -oE '[a-z0-9_]+_v68\.bin:[0-9a-f]{64}' "$D/face/face.mk" | awk -F: '{print $2 "  ./" $1}' | LC_ALL=C sort -k2)
   got=$(cd face/prebuilt 2>/dev/null && sha256sum ./*.bin 2>/dev/null | LC_ALL=C sort -k2)
   [ -n "$want" ] && [ "$want" = "$got" ] && ok "face models ($(echo "$want" | wc -l))" || no "face models"
 fi
-[ "$(s prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk)" = "$(cut -d' ' -f1 "$G/device/huawei/gaokun3/prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk.sha256")" ] && ok "fcitx5 APK" || no "fcitx5"
+[ "$(s prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk)" = "$(cut -d' ' -f1 "$D/prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk.sha256")" ] && ok "fcitx5 APK" || no "fcitx5"
 v=$(head -1 prebuilt-gk3boot/version | tr -d '\r\n'); e=$(LC_ALL=C grep -ao "gk3boot-[A-Za-z0-9._+-]*" prebuilt-gk3boot/gk3boot.efi | sort -u | tr '\n' ' ')
 [ "$e" = "gk3boot-$v " ] && ok "gk3boot.efi version $v matches the embedded string" || no "gk3boot version '$v' vs '$e'"
 case "$v" in *.dirty*) no "gk3boot version is .dirty";; esac
-lock=$G/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock
+lock=$D/prebuilt-gk3boot/gk3boot.lock
 if [ -f "$lock" ]; then
   [ "$v" = "$(sed -n 's/^version=//p' "$lock")" ] && [ "$(s prebuilt-gk3boot/gk3boot.efi)" = "$(sed -n 's/^gk3boot.efi=//p' "$lock")" ] \
     && [ "$(s prebuilt-gk3boot/fastboot.img)" = "$(sed -n 's/^fastboot.img=//p' "$lock")" ] \

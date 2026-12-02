@@ -22,7 +22,8 @@
 # regeneration from docs/dev/mesa-a17.md. The kernel and DTB are built here
 # from the same gaokun-android commit (build-kernel.sh, recipe in kernel/ of
 # the inputs bundle) unless prebuilt-kernel is set; gk3boot.efi and fastboot.img
-# come from the gk3boot release pinned in prebuilt-gk3boot/gk3boot.lock, or, for
+# come from the gk3boot release pinned in prebuilt-gk3boot/gk3boot.lock (always, when the
+# device tree is its own repository), or, for
 # commits from before the gk3boot repository, from the workflow's arm64 job
 # (gk3cloud ci-gk3boot), which builds them from the same commit, unless
 # prebuilt-gk3boot is set (ignored for commits with the lock). Output is plain ASCII.
@@ -306,14 +307,22 @@ git init -q "$G"
 git -C "$G" fetch -q "$W/src.bundle" '+refs/*:refs/bundle/*'
 git -C "$G" checkout -q --detach "$COMMIT"
 echo "gaokun-android: $(git -C "$G" log -1 --format='%h %cs %s')"
+# Commits whose local manifest has the device tree repository: repo sync checks it out and
+# scripts/prepare-tree.sh prepares the tree. Older commits carry device/huawei/gaokun3 themselves.
+DEVREPO=0
+if grep -q 'path="device/huawei/gaokun3"' "$G/manifests/local_manifest_gaokun3.xml"; then
+    DEVREPO=1
+    echo "device tree: the repository pinned in the local manifest"
+fi
 
 # Commits with prebuilt-gk3boot/gk3boot.lock take gk3boot from the pinned release
 # of the gk3boot repository. Older commits: gk3boot is built by the workflow's
 # arm64 job while this VM starts, and the gk3boot stage waits for it right before
 # the prebuilts check; commits before build-prebuilt.sh use the inputs bundle's
 # prebuilt-gk3boot (so does that job).
-if [ -f "$G/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock" ]; then
+if [ "$DEVREPO" = 1 ] || [ -f "$G/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock" ]; then
     # device.mk refuses any other version, so the inputs bundle's copy cannot be used.
+    # (The device tree repository always has the lock.)
     GMODE=release
     echo "gk3boot: the release pinned in prebuilt-gk3boot/gk3boot.lock"
     has prebuilt-gk3boot && echo "gk3boot: prebuilt-gk3boot ignored: this commit pins a gk3boot release"
@@ -393,29 +402,47 @@ du -sh .repo | cut -f1 | sed 's/^/.repo size: /'
 # ---------------------------------------------------------------- tree preparation
 stage tree
 cd "$SRC"
-rm -rf device/huawei/gaokun3
-mkdir -p device/huawei
-cp -a "$G/device/huawei/gaokun3" device/huawei/
-cp -a "$W/inputs/device/huawei/gaokun3/." device/huawei/gaokun3/
-# boot_control links libgk3core. Commits from before the gk3boot repository keep
-# its sources outside the device tree (tools/gk3boot/core); newer ones get it from
-# bootable/gk3boot through the local manifest.
-if [ -d "$G/tools/gk3boot/core" ]; then
-    cp -a "$G/tools/gk3boot/core" device/huawei/gaokun3/gk3core
-else
-    [ -f bootable/gk3boot/core/Android.bp ] || die "neither tools/gk3boot/core nor bootable/gk3boot is there"
-fi
-python3 "$G/scripts/crdroid-tree-fixes.py" "$SRC" || die "crdroid-tree-fixes.py failed"
-
 LC_PIN=$(sed -n 's/^PIN=\([0-9a-f]\{40\}\).*/\1/p' "$G/scripts/camera/setup-libcamera-tree.sh")
 [ -n "$LC_PIN" ] || die "cannot read the libcamera PIN from setup-libcamera-tree.sh"
 git clone -q https://gitlab.freedesktop.org/camera/libcamera.git "$W/libcamera" \
     || git clone -q https://git.libcamera.org/libcamera/libcamera.git "$W/libcamera" \
     || die "cannot clone libcamera"
-bash "$G/scripts/camera/setup-libcamera-tree.sh" "$SRC" "$W/libcamera" \
-    || die "setup-libcamera-tree.sh failed"
-bash "$G/scripts/mesa-a17/regen.sh" "$SRC/external/mesa3d" --allow-crdroid-tree --tree "$SRC" \
-    || die "mesa regen.sh failed"
+DT=device/huawei/gaokun3
+INP=$W/inputs/$DT
+if [ "$DEVREPO" = 1 ]; then
+    git -C "$DT" rev-parse --git-dir >/dev/null 2>&1 || die "$DT is not a checkout of the device tree repository"
+    # From the inputs bundle only the face models and the kernel slot (prebuilt-boot) are used:
+    # the proprietary files come from the vendor repository and prepare-tree.sh fetches the rest.
+    # Single files, so that no README from the bundle replaces a tracked one.
+    for f in "$INP"/face/prebuilt/*.bin; do
+        [ -f "$f" ] && cp -a "$f" "$DT/face/prebuilt/"
+    done
+    bash "$G/scripts/prepare-tree.sh" "$SRC" --libcamera "$W/libcamera" || die "prepare-tree.sh failed"
+    # After prepare-tree.sh, which would check the bundle's kernel; the kernel stage replaces it.
+    [ -f "$INP/prebuilt-boot/vmlinuz.efi" ] && [ -d "$INP/prebuilt-boot/dtb" ] \
+        || die "the inputs bundle has no prebuilt-boot/vmlinuz.efi and dtb/"
+    cp -a "$INP/prebuilt-boot/vmlinuz.efi" "$DT/prebuilt-boot/"
+    rm -rf "$DT/prebuilt-boot/dtb"
+    cp -a "$INP/prebuilt-boot/dtb" "$DT/prebuilt-boot/"
+else
+    rm -rf "$DT"
+    mkdir -p device/huawei
+    cp -a "$G/$DT" device/huawei/
+    cp -a "$INP/." "$DT/"
+    # boot_control links libgk3core. Commits from before the gk3boot repository keep
+    # its sources outside the device tree (tools/gk3boot/core); newer ones get it from
+    # bootable/gk3boot through the local manifest.
+    if [ -d "$G/tools/gk3boot/core" ]; then
+        cp -a "$G/tools/gk3boot/core" "$DT/gk3core"
+    else
+        [ -f bootable/gk3boot/core/Android.bp ] || die "neither tools/gk3boot/core nor bootable/gk3boot is there"
+    fi
+    python3 "$G/scripts/crdroid-tree-fixes.py" "$SRC" || die "crdroid-tree-fixes.py failed"
+    bash "$G/scripts/camera/setup-libcamera-tree.sh" "$SRC" "$W/libcamera" \
+        || die "setup-libcamera-tree.sh failed"
+    bash "$G/scripts/mesa-a17/regen.sh" "$SRC/external/mesa3d" --allow-crdroid-tree --tree "$SRC" \
+        || die "mesa regen.sh failed"
+fi
 
 if [ "$CACHE_REFRESH" = 1 ]; then
     # Started after the tree stage: crdroid-tree-fixes.py writes objects and indexes
@@ -495,7 +522,9 @@ G_VER=$(head -n 1 "$PG/version" | tr -d '\r\n')
 G_ESHA=$(sha256sum "$PG/gk3boot.efi" | cut -d' ' -f1)
 G_FSHA=$(sha256sum "$PG/fastboot.img" | cut -d' ' -f1)
 echo "gk3boot ($GMODE): version $G_VER, gk3boot.efi $G_ESHA, fastboot.img $G_FSHA"
-bash /opt/gk3/check-set.sh "$SRC/device/huawei/gaokun3" "$G" || die "prebuilts check failed"
+VD=
+[ -d "$SRC/vendor/huawei/gaokun3/proprietary" ] && VD=$SRC/vendor/huawei/gaokun3
+bash /opt/gk3/check-set.sh "$SRC/device/huawei/gaokun3" "$G" $VD || die "prebuilts check failed"
 
 # ---------------------------------------------------------------- ccache
 if [ -n "$CC_RESTORE_PID" ]; then

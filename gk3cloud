@@ -239,9 +239,11 @@ parse_build_opts() {
     done
 }
 
-# Same check as sync-device-tree.sh step 0: a broken XML in the device tree
-# only fails minutes into a full build, so catch it before starting a VM.
+# A broken XML in the device tree only fails minutes into a full build, so catch
+# it before starting a VM. Commits that take the device tree from its own
+# repository have none here: its CI and prepare-tree.sh check it.
 check_xml() {
+    git -C "$GK3C_REPO" cat-file -e "$1:device/huawei/gaokun3" 2>/dev/null || return 0
     rm -rf "$TMP/dt"; mkdir -p "$TMP/dt"
     git -C "$GK3C_REPO" archive "$1" device/huawei/gaokun3 | tar -x -C "$TMP/dt"
     python3 -I - "$TMP/dt/device/huawei/gaokun3" <<'PY' || die "the device tree has XML files that do not parse"
@@ -449,7 +451,8 @@ cmd_ci_gk3boot() {
         return
     fi
     git -C "$GK3C_REPO" worktree add --quiet --detach "$src" "$CI_SHA"
-    if [ -f "$src/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock" ]; then
+    if [ -f "$src/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock" ] ||
+       grep -q 'path="device/huawei/gaokun3"' "$src/manifests/local_manifest_gaokun3.xml" 2>/dev/null; then
         say "gk3boot: this commit pins a gk3boot release, which the VM downloads"
         return
     fi
