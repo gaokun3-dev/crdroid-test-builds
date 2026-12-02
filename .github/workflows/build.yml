@@ -1,20 +1,16 @@
-# Builds crDroid for gaokun3 on a GCE build VM and publishes the artifacts as
-# a release of this repository (see README.md). Manual runs only.
+# Builds a branch of gaokun-android on a GCE build VM and publishes the
+# artifacts as a release of this repository (see README.md). Manual runs only.
 name: Build
 
-run-name: Build ${{ inputs.ref }}${{ inputs.commit && format(' ({0})', inputs.commit) || '' }}
+run-name: Build ${{ inputs.branch }}
 
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: gaokun-android branch, tag or commit to build (with commit, only a label)
+      branch:
+        description: gaokun-android branch to build (its latest commit when the run starts)
         required: true
         default: dev
-      commit:
-        description: Full SHA of a commit that gk3cloud build has staged in GCS (overrides ref)
-        required: false
-        default: ''
       options:
         description: Build options, e.g. --no-ccache --prebuilt-kernel --on-demand
         required: false
@@ -34,7 +30,28 @@ env:
   GK3C_PROJECT: gk3-build-us-east1
 
 jobs:
+  # The branch's latest commit, resolved once so that both jobs below build
+  # the same commit even when the branch moves during the run.
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - id: sha
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          [[ $BRANCH =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::invalid branch name: $BRANCH"; exit 1; }
+          sha=$(git ls-remote --heads https://github.com/gaokun3-dev/gaokun-android "refs/heads/$BRANCH" \
+                | awk -v r="refs/heads/$BRANCH" '$2 == r { print $1 }')
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::gaokun3-dev/gaokun-android has no branch $BRANCH"; exit 1; }
+          echo "$BRANCH: $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: resolve
     runs-on: ubuntu-24.04
     # GitHub-hosted jobs end after 6 h; a build takes about 1 h.
     timeout-minutes: 355
@@ -47,7 +64,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gaokun3-dev/gaokun-android
-          ref: dev
+          ref: ${{ needs.resolve.outputs.sha }}
           path: gaokun-android
           fetch-depth: 0
           persist-credentials: false
@@ -60,14 +77,15 @@ jobs:
       - name: Build and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          IN_REF: ${{ inputs.ref }}
-          IN_COMMIT: ${{ inputs.commit }}
+          IN_BRANCH: ${{ inputs.branch }}
+          IN_SHA: ${{ needs.resolve.outputs.sha }}
           IN_OPTIONS: ${{ inputs.options }}
         run: pipeline/gk3cloud ci
 
   # gk3boot.efi and fastboot.img for the same commit, built natively on arm64
   # while the build VM starts; the VM picks them up from GCS (gk3cloud ci-gk3boot).
   gk3boot:
+    needs: resolve
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     permissions:
@@ -82,7 +100,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gaokun3-dev/gaokun-android
-          ref: dev
+          ref: ${{ needs.resolve.outputs.sha }}
           path: gaokun-android
           fetch-depth: 0
           persist-credentials: false
@@ -100,7 +118,7 @@ jobs:
 
       - name: Build gk3boot
         env:
-          IN_REF: ${{ inputs.ref }}
-          IN_COMMIT: ${{ inputs.commit }}
+          IN_BRANCH: ${{ inputs.branch }}
+          IN_SHA: ${{ needs.resolve.outputs.sha }}
           IN_OPTIONS: ${{ inputs.options }}
         run: pipeline/gk3cloud ci-gk3boot

@@ -3,17 +3,6 @@
 #
 #   gk3cloud setup                one-time project setup; safe to run again
 #   gk3cloud inputs DIR           upload a prebuilts bundle and make it the current one
-#   gk3cloud build [options]      start a build through the GitHub workflow
-#       --ref REF        gaokun-android commit-ish to build (default: upstream/dev);
-#                        unpushed commits build too, their release stays a draft
-#       --on-demand      standard VM instead of Spot
-#       --keep-on-fail   keep the VM after a failed build (max-run-duration still applies)
-#       --no-ccache      build without ccache; the cache in GCS is left untouched
-#       --prebuilt-kernel  use the inputs bundle's prebuilt-boot instead of building the kernel
-#       --prebuilt-gk3boot use the inputs bundle's prebuilt-gk3boot instead of building gk3boot
-#       --version STR    set GK3_VERSION (ro.vendor.gaokun3.version)
-#       --inputs NAME    prebuilts bundle name (default: the last one uploaded)
-#       --zone ZONE      try only this zone
 #   gk3cloud ci                   run one build (GitHub workflow only)
 #   gk3cloud ci-gk3boot           build gk3boot.efi and fastboot.img for that build
 #                                 (GitHub workflow, arm64 runner)
@@ -22,6 +11,9 @@
 #   gk3cloud fetch NAME [DIR]     download a build's release assets and verify them
 #                                 against its SHA256SUMS (default DIR: ./NAME)
 #   gk3cloud kill NAME            delete a build VM
+#
+# Builds start only from the GitHub workflow, for a branch of gaokun-android
+# (README.md).
 #
 # Output is plain ASCII.
 
@@ -46,7 +38,7 @@ need_project() {
 
 need_repo() {
     git -C "$GK3C_REPO" rev-parse --git-dir >/dev/null 2>&1 \
-        || die "no gaokun-android checkout at $GK3C_REPO (put it next to this repository, or set GK3C_REPO)"
+        || die "no gaokun-android checkout at $GK3C_REPO"
 }
 
 TMP=$(mktemp -d)
@@ -213,6 +205,15 @@ b64() { base64 -w0 "$1"; }
 # Build options shared by `build` and `ci`. Sets the O_* variables and FWD
 # (the options again, for the workflow). Values are checked here because the
 # workflow passes them on from its free-text input.
+# Build options (the workflow's "options" input):
+#   --on-demand        standard VM instead of Spot
+#   --keep-on-fail     keep the VM after a failed build (max-run-duration still applies)
+#   --no-ccache        build without ccache; the cache in GCS is left untouched
+#   --prebuilt-kernel  use the inputs bundle's prebuilt-boot instead of building the kernel
+#   --prebuilt-gk3boot use the inputs bundle's prebuilt-gk3boot instead of building gk3boot
+#   --version STR      set GK3_VERSION (ro.vendor.gaokun3.version)
+#   --inputs NAME      prebuilts bundle name (default: the last one uploaded)
+#   --zone ZONE        try only this zone
 parse_build_opts() {
     O_SPOT=1; O_KEEP=0; O_CCACHE=1; O_PKERNEL=0; O_PGK3BOOT=0; O_VERSION=; O_INPUTS=; O_ZONES=$GK3C_ZONES; FWD=()
     while [ $# -gt 0 ]; do
@@ -256,19 +257,7 @@ sys.exit(1 if bad else 0)
 PY
 }
 
-# Checks the prebuilts bundle a build will use (with the caller's own
-# credentials; the workflow's account cannot read the inputs bucket).
-resolve_inputs() {
-    INPUTS_NAME=$O_INPUTS
-    if [ -z "$INPUTS_NAME" ]; then
-        INPUTS_NAME=$(gcloud storage cat "$B_INPUTS/prebuilts/CURRENT" 2>/dev/null | tr -d '\n') \
-            || die "no prebuilts uploaded yet: run gk3cloud inputs"
-    fi
-    gcloud storage ls "$B_INPUTS/prebuilts/$INPUTS_NAME.tar.zst" >/dev/null 2>&1 \
-        || die "prebuilts bundle $INPUTS_NAME not found in $B_INPUTS"
-}
-
-# Ships the exact commit to the VM as a git bundle, so unpushed commits build too.
+# Ships the commit to the VM as a git bundle in GCS (one per commit, kept 30 days).
 ensure_bundle() {
     local sha=$1 bundle=$B_CACHE/src/$1.bundle tref=refs/gk3cloud/build-$$
     gcloud storage ls "$bundle" >/dev/null 2>&1 && return
@@ -343,98 +332,28 @@ start_vm() {
     say "started $name in $VM_ZONE"
 }
 
-# ------------------------------------------------------------------ build (local)
-# Builds run in the GitHub workflow, which holds the token for the release.
-# This stages the commit in GCS and starts the workflow for it.
-cmd_build() {
-    need_project
-    command -v gh >/dev/null || die "gh is not installed"
-    local ref=upstream/dev args=()
-    while [ $# -gt 0 ]; do
-        case $1 in
-            --ref) ref=${2:?--ref needs a value}; shift ;;
-            *) args+=("$1") ;;
-        esac
-        shift
-    done
-    parse_build_opts "${args[@]}"
-
-    need_repo
-    local sha label
-    sha=$(git -C "$GK3C_REPO" rev-parse --verify --quiet "$ref^{commit}") || die "unknown ref in $GK3C_REPO: $ref"
-    say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha")"
-    check_xml "$sha"
-    resolve_inputs
-    ensure_bundle "$sha"
-    # The label names the release and shows in the public run log, so only
-    # a branch of the remote repository is named; anything else is "local".
-    label=local
-    case $ref in
-        upstream/*|origin/*) label=${ref#*/}
-            [[ $label =~ ^[A-Za-z0-9._/-]+$ ]] || label=local ;;
-    esac
-
-    local before url
-    before=$(gh run list -R "$GK3C_GH_REPO" --workflow build.yml --limit 1 --json databaseId --jq '.[0].databaseId // 0')
-    gh workflow run build.yml -R "$GK3C_GH_REPO" --ref main \
-        -f ref="$label" -f commit="$sha" -f options="${FWD[*]}" >/dev/null
-    say "workflow started for $label (${sha:0:12})"
-    local i
-    for i in 1 2 3 4 5 6; do
-        sleep 5
-        url=$(gh run list -R "$GK3C_GH_REPO" --workflow build.yml --limit 1 --json databaseId,url \
-              --jq ".[0] | select(.databaseId != $before) | .url")
-        [ -n "$url" ] && break
-    done
-    echo "   run:     ${url:-https://github.com/$GK3C_GH_REPO/actions/workflows/build.yml}"
-    echo "   the VM name (for log/fetch/kill) appears in the run's log and in: $0 status"
-}
-
 # ------------------------------------------------------------------ ci (GitHub workflow)
-# Inputs come from the environment: IN_REF (branch, tag or commit in the
-# source repository; with IN_COMMIT only a label), IN_COMMIT (a full SHA
-# whose bundle `build` staged in GCS), IN_OPTIONS (build options).
-#
-# The run's log is public. For a commit that is not on the source branch
-# (its release stays a draft) it shows only the stages, not the commit's
-# subject or the build output.
+# Inputs come from the environment: IN_BRANCH (the gaokun-android branch),
+# IN_SHA (its latest commit, resolved once by the workflow's resolve job so
+# that both jobs build the same commit), IN_OPTIONS (build options).
 #
 # Both jobs of the workflow start with ci_resolve, which checks the
-# environment, parses the build options and resolves the commit: it sets
-# CI_REF, CI_SHA and CI_PUBLISH (1: the commit is on the source branch).
+# environment and the inputs and parses the build options: it sets CI_BRANCH
+# and CI_SHA.
 ci_resolve() {
     [ "${GITHUB_ACTIONS:-}" = true ] || die "ci and ci-gk3boot run only in the GitHub workflow"
     : "${GITHUB_RUN_ID:?}"
     [ "${GITHUB_REPOSITORY:-}" = "$GK3C_GH_REPO" ] || die "this workflow belongs to $GK3C_GH_REPO"
     need_project
     need_repo
-    local commit=${IN_COMMIT:-} opts=() c
-    CI_REF=${IN_REF:-$GK3C_SRC_BRANCH}; CI_SHA=; CI_PUBLISH=0
-    [[ $CI_REF =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid ref: $CI_REF"
+    local opts=()
+    CI_BRANCH=${IN_BRANCH:-}; CI_SHA=${IN_SHA:-}
+    [[ $CI_BRANCH =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid branch: $CI_BRANCH"
+    [[ $CI_SHA =~ ^[0-9a-f]{40}$ ]] || die "invalid commit: $CI_SHA"
+    git -C "$GK3C_REPO" cat-file -e "$CI_SHA^{commit}" 2>/dev/null || die "commit $CI_SHA is not in the checkout"
     # Split on whitespace without globbing.
     read -r -a opts <<<"${IN_OPTIONS:-}"
     parse_build_opts "${opts[@]}"
-
-    if [ -n "$commit" ]; then
-        [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "commit must be a full 40-character SHA"
-        CI_SHA=$commit
-        if ! git -C "$GK3C_REPO" cat-file -e "$CI_SHA^{commit}" 2>/dev/null; then
-            gcloud storage cp -q "$B_CACHE/src/$CI_SHA.bundle" "$TMP/src.bundle" \
-                || die "commit $CI_SHA is neither in $GK3C_SRC_REPO nor staged in $B_CACHE/src"
-            git -C "$GK3C_REPO" fetch -q "$TMP/src.bundle" '+refs/*:refs/staged/*'
-            git -C "$GK3C_REPO" cat-file -e "$CI_SHA^{commit}" 2>/dev/null || die "the staged bundle lacks $CI_SHA"
-        fi
-    else
-        for c in "refs/remotes/origin/$CI_REF" "refs/tags/$CI_REF" "$CI_REF"; do
-            CI_SHA=$(git -C "$GK3C_REPO" rev-parse --verify --quiet "$c^{commit}") && break
-        done
-        [ -n "$CI_SHA" ] || die "unknown ref in $GK3C_SRC_REPO: $CI_REF"
-    fi
-
-    # Builds of commits on the source branch are published; others stay drafts.
-    git -C "$GK3C_REPO" merge-base --is-ancestor "$CI_SHA" "refs/remotes/origin/$GK3C_SRC_BRANCH" 2>/dev/null \
-        && CI_PUBLISH=1
-    return 0
 }
 
 cmd_ci() {
@@ -442,12 +361,8 @@ cmd_ci() {
         || die "ci runs only in the GitHub workflow: it hands the run's own token to the build VM"
     : "${GH_TOKEN:?}" "${GITHUB_SHA:?}" "${GITHUB_SERVER_URL:?}"
     ci_resolve
-    local ref=$CI_REF sha=$CI_SHA publish=$CI_PUBLISH
-    if [ "$publish" = 1 ]; then
-        say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha") ($ref)"
-    else
-        say "commit ${sha:0:12}: not on $GK3C_SRC_BRANCH; the release stays a draft and this log shows only the stages"
-    fi
+    local branch=$CI_BRANCH sha=$CI_SHA
+    say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha") ($branch)"
     check_xml "$sha"
     ensure_bundle "$sha"
 
@@ -463,7 +378,7 @@ cmd_ci() {
     start_vm "$name" "$sha" "$rel_url" "$TMP/gh-token"
     rm -f "$TMP/gh-token"
 
-    if [ "$publish" = 1 ]; then cmd_log "$name" -f; else LOG_STAGES_ONLY=1 cmd_log "$name" -f; fi
+    cmd_log "$name" -f
     VM_DONE=1
     gcloud storage cat "$B_LOGS/$name/result.json" > "$TMP/result.json" 2>/dev/null \
         || die "no result.json for $name"
@@ -501,7 +416,7 @@ PY
 
     # From here on the draft holds a good build: keep it whatever happens.
     local draft=$DRAFT_ID; DRAFT_ID=
-    if ! finish_release "$draft" "$name" "$sha" "$ref" "$publish"; then
+    if ! finish_release "$draft" "$name" "$sha" "$branch"; then
         echo "error: the build succeeded, but its release was not finished; the draft is kept:" \
             "$GITHUB_SERVER_URL/$GK3C_GH_REPO/releases" >&2
         exit 1
@@ -550,18 +465,12 @@ cmd_ci_gk3boot() {
     say "gk3boot $(head -n 1 "$out/version" | tr -cd 'A-Za-z0-9._+-') built in $((SECONDS - t0)) s"
 }
 
-# finish_release ID NAME SHA REF PUBLISH: title, notes, and publication. Runs
-# with errexit off (called from an if), so every step checks for itself.
+# finish_release ID NAME SHA BRANCH: title, notes, and publication; builds of
+# the source branch become the latest release. Runs with errexit off (called
+# from an if), so every step checks for itself.
 finish_release() {
-    local id=$1 name=$2 sha=$3 ref=$4 publish=$5 branch
-    # The branch shown is REF when it names a branch of the source repository;
-    # a tag, a commit or a local label shows as the source branch when the
-    # commit is on it.
-    branch=$ref
-    if ! git -C "$GK3C_REPO" rev-parse --verify --quiet "refs/remotes/origin/$ref" >/dev/null \
-            && [ "$publish" = 1 ]; then
-        branch=$GK3C_SRC_BRANCH
-    fi
+    local id=$1 name=$2 sha=$3 branch=$4 latest=false tag
+    [ "$branch" = "$GK3C_SRC_BRANCH" ] && latest=true
     python3 -I "$HERE/release-notes.py" "$TMP/result.json" "$GK3C_SRC_REPO" "$sha" "$branch" \
         "$TMP/title" > "$TMP/notes.md" || return 1
     # Every edit of a draft repeats tag_name: GitHub resets a draft's tag to
@@ -569,15 +478,10 @@ finish_release() {
     # that tag (which immutable releases keep for good).
     gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F body=@"$TMP/notes.md" \
         -f name="$(cat "$TMP/title")" >/dev/null || return 1
-    if [ "$publish" = 1 ]; then
-        local tag
-        tag=$(gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F draft=false \
-            -f make_latest=true --jq .tag_name) || return 1
-        [ "$tag" = "$name" ] || { echo "error: the release was published with tag $tag instead of $name" >&2; return 1; }
-        say "published $GITHUB_SERVER_URL/$GK3C_GH_REPO/releases/tag/$name"
-    else
-        say "kept as a draft: ${sha:0:12} is not on $GK3C_SRC_BRANCH"
-    fi
+    tag=$(gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F draft=false \
+        -f make_latest="$latest" --jq .tag_name) || return 1
+    [ "$tag" = "$name" ] || { echo "error: the release was published with tag $tag instead of $name" >&2; return 1; }
+    say "published $GITHUB_SERVER_URL/$GK3C_GH_REPO/releases/tag/$name"
 }
 
 # ------------------------------------------------------------------ log / status
@@ -585,8 +489,6 @@ cmd_log() {
     need_project
     local name=${1:?usage: gk3cloud log NAME [-f]} follow=${2:-} url seen=0 n loops=0 gone=0 list
     url=$B_LOGS/$name/build.log
-    # LOG_STAGES_ONLY=1: print only the stage lines (for public logs of unpublished builds).
-    local filter=(cat); [ "${LOG_STAGES_ONLY:-0}" = 1 ] && filter=(grep -a -E '^=== ')
     if [ "$follow" != -f ]; then
         gcloud storage cat "$url" 2>/dev/null | tail -n "${LINES_SHOWN:-60}" || echo "(no log yet)"
         show_result "$name"
@@ -608,7 +510,7 @@ cmd_log() {
         fi
         if gcloud storage cat "$url" > "$TMP/log" 2>/dev/null; then
             n=$(wc -l < "$TMP/log")
-            [ "$n" -gt "$seen" ] && tail -n +"$((seen + 1))" "$TMP/log" | "${filter[@]}" || true
+            [ "$n" -gt "$seen" ] && tail -n +"$((seen + 1))" "$TMP/log" || true
             seen=$n
         fi
         if gcloud storage ls "$B_LOGS/$name/result.json" >/dev/null 2>&1; then
@@ -626,13 +528,13 @@ print(int(r.get("status") != "ok" and "keep-on-fail" in (r.get("flags") or [])))
                 nap 30; waits=$((waits + 1))
                 if gcloud storage cat "$url" > "$TMP/log" 2>/dev/null; then
                     n=$(wc -l < "$TMP/log")
-                    [ "$n" -gt "$seen" ] && tail -n +"$((seen + 1))" "$TMP/log" | "${filter[@]}" || true
+                    [ "$n" -gt "$seen" ] && tail -n +"$((seen + 1))" "$TMP/log" || true
                     seen=$n
                 fi
             done
             [ "$waits" -ge 140 ] && echo "(VM $name still exists after 70 min; check gk3cloud status)"
             gcloud storage cat "$url" > "$TMP/log" 2>/dev/null \
-                && { tail -n +"$((seen + 1))" "$TMP/log" | "${filter[@]}" || true; }
+                && { tail -n +"$((seen + 1))" "$TMP/log" || true; }
             show_result "$name"
             return
         fi
@@ -773,7 +675,7 @@ cmd_kill() {
 # branch exits, so nothing after it is ever read from a changed file.
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
-    setup|inputs|build|ci|log|status|fetch|kill) "cmd_$cmd" "$@"; exit ;;
+    setup|inputs|ci|log|status|fetch|kill) "cmd_$cmd" "$@"; exit ;;
     ci-gk3boot) cmd_ci_gk3boot "$@"; exit ;;
     *) sed -n '2,/^# Output is plain ASCII/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

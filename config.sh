@@ -21,20 +21,15 @@ GK3C_ROLE=${GK3C_ROLE:-gk3SelfDelete}
 # GitHub: this repository (workflow and releases) and the source repository.
 GK3C_GH_REPO=${GK3C_GH_REPO:-gaokun3-dev/crdroid-test-builds}
 GK3C_SRC_REPO=${GK3C_SRC_REPO:-gaokun3-dev/gaokun-android}
-# The source branch whose builds are published; builds of other commits stay drafts.
+# The source branch whose builds are marked as the latest release.
 GK3C_SRC_BRANCH=${GK3C_SRC_BRANCH:-dev}
 # Service account the workflow impersonates through Workload Identity Federation.
 GK3C_DISPATCH_SA=${GK3C_DISPATCH_SA:-gk3-dispatch}
 GK3C_WIF_POOL=${GK3C_WIF_POOL:-github}
 GK3C_WIF_PROVIDER=${GK3C_WIF_PROVIDER:-gaokun3-dev}
 
-# gaokun-android checkout used to resolve refs and to cut the source bundle:
-# next to this repository (as in the GitHub workflow), else one level up.
-if [ -z "${GK3C_REPO:-}" ]; then
-    GK3C_REPO=$HERE/../gaokun-android
-    if [ ! -e "$GK3C_REPO/.git" ] && [ -e "$HERE/../../gaokun-android/.git" ]; then
-        GK3C_REPO=$HERE/../../gaokun-android
-    fi
-fi
+# gaokun-android checkout that `ci` checks and cuts the source bundle from;
+# the GitHub workflow puts it next to this repository.
+GK3C_REPO=${GK3C_REPO:-$HERE/../gaokun-android}
 # Where `gk3cloud fetch` puts a build's directory when no DIR is given (default: .).
 GK3C_FETCH_DIR=${GK3C_FETCH_DIR:-}
