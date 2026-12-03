@@ -18,10 +18,11 @@
 #   gk3-gk3boot    gs:// prefix where the workflow's arm64 job leaves gk3boot.tar
 #   gk3-run        <run id>-<attempt> of that workflow run (names its failure log)
 #
-# The recipe follows gaokun-android docs/BUILDING.zh-CN.md, plus the Mesa
-# regeneration from docs/dev/mesa-a17.md. The kernel and DTB are built here
-# from the same gaokun-android commit (build-kernel.sh, recipe in kernel/ of
-# the inputs bundle) unless prebuilt-kernel is set; gk3boot.efi and fastboot.img
+# The recipe follows gaokun-android docs/BUILDING.zh-CN.md (commits before
+# gaokun3-dev/mesa also regenerate Mesa, docs/dev/mesa-a17.md). The kernel
+# and DTB are built here from the same gaokun-android commit (build-kernel.sh,
+# recipe in kernel/ of the inputs bundle) unless prebuilt-kernel is set;
+# gk3boot.efi and fastboot.img
 # come from the gk3boot release pinned in prebuilt-gk3boot/gk3boot.lock (always, when the
 # device tree is its own repository), or, for
 # commits from before the gk3boot repository, from the workflow's arm64 job
@@ -247,7 +248,8 @@ fi
 # AOSP/LineageOS host packages, plus what the gaokun-android scripts check for:
 # meson/ninja/pkg-config/ply/yaml/libyaml (libcamera generation, commits before
 # gaokun3-dev/libcamera), cabextract
-# (fetch-denoise-blobs.py), python3 >= 3.11 (Mesa regeneration), libclang (bindgen
+# (fetch-denoise-blobs.py), python3 >= 3.11 (Mesa regeneration, commits
+# before gaokun3-dev/mesa), libclang (bindgen
 # for the kernel's Rust code, build-kernel.sh).
 # no-ccache leaves ccache out: crDroid's envsetup.sh enables it whenever it is
 # installed.
