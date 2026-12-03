@@ -245,7 +245,8 @@ if ! command -v gcloud >/dev/null; then
     "${APT[@]}" install google-cloud-cli >/dev/null
 fi
 # AOSP/LineageOS host packages, plus what the gaokun-android scripts check for:
-# meson/ninja/pkg-config/ply/yaml/libyaml (libcamera generation), cabextract
+# meson/ninja/pkg-config/ply/yaml/libyaml (libcamera generation, commits before
+# gaokun3-dev/libcamera), cabextract
 # (fetch-denoise-blobs.py), python3 >= 3.11 (Mesa regeneration), libclang (bindgen
 # for the kernel's Rust code, build-kernel.sh).
 # no-ccache leaves ccache out: crDroid's envsetup.sh enables it whenever it is
@@ -402,11 +403,20 @@ du -sh .repo | cut -f1 | sed 's/^/.repo size: /'
 # ---------------------------------------------------------------- tree preparation
 stage tree
 cd "$SRC"
-LC_PIN=$(sed -n 's/^PIN=\([0-9a-f]\{40\}\).*/\1/p' "$G/scripts/camera/setup-libcamera-tree.sh")
-[ -n "$LC_PIN" ] || die "cannot read the libcamera PIN from setup-libcamera-tree.sh"
-git clone -q https://gitlab.freedesktop.org/camera/libcamera.git "$W/libcamera" \
-    || git clone -q https://git.libcamera.org/libcamera/libcamera.git "$W/libcamera" \
-    || die "cannot clone libcamera"
+# Commits whose local manifest pins gaokun3-dev/libcamera get external/libcamera from repo sync
+# (prepare-tree.sh checks it). Older commits replace it with upstream libcamera + patches/libcamera.
+LCREPO=0
+if grep -q 'name="gaokun3-dev/libcamera"' "$G/manifests/local_manifest_gaokun3.xml"; then
+    [ "$DEVREPO" = 1 ] || die "the local manifest pins gaokun3-dev/libcamera but not the device tree repository"
+    LCREPO=1
+    echo "libcamera: the repository pinned in the local manifest"
+else
+    LC_PIN=$(sed -n 's/^PIN=\([0-9a-f]\{40\}\).*/\1/p' "$G/scripts/camera/setup-libcamera-tree.sh")
+    [ -n "$LC_PIN" ] || die "cannot read the libcamera PIN from setup-libcamera-tree.sh"
+    git clone -q https://gitlab.freedesktop.org/camera/libcamera.git "$W/libcamera" \
+        || git clone -q https://git.libcamera.org/libcamera/libcamera.git "$W/libcamera" \
+        || die "cannot clone libcamera"
+fi
 DT=device/huawei/gaokun3
 INP=$W/inputs/$DT
 if [ "$DEVREPO" = 1 ]; then
@@ -417,7 +427,11 @@ if [ "$DEVREPO" = 1 ]; then
     for f in "$INP"/face/prebuilt/*.bin; do
         [ -f "$f" ] && cp -a "$f" "$DT/face/prebuilt/"
     done
-    bash "$G/scripts/prepare-tree.sh" "$SRC" --libcamera "$W/libcamera" || die "prepare-tree.sh failed"
+    if [ "$LCREPO" = 1 ]; then
+        bash "$G/scripts/prepare-tree.sh" "$SRC" || die "prepare-tree.sh failed"
+    else
+        bash "$G/scripts/prepare-tree.sh" "$SRC" --libcamera "$W/libcamera" || die "prepare-tree.sh failed"
+    fi
     # After prepare-tree.sh, which would check the bundle's kernel; the kernel stage replaces it.
     [ -f "$INP/prebuilt-boot/vmlinuz.efi" ] && [ -d "$INP/prebuilt-boot/dtb" ] \
         || die "the inputs bundle has no prebuilt-boot/vmlinuz.efi and dtb/"
