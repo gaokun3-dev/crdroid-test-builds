@@ -423,12 +423,15 @@ DT=device/huawei/gaokun3
 INP=$W/inputs/$DT
 if [ "$DEVREPO" = 1 ]; then
     git -C "$DT" rev-parse --git-dir >/dev/null 2>&1 || die "$DT is not a checkout of the device tree repository"
-    # From the inputs bundle only the face models and the kernel slot (prebuilt-boot) are used:
-    # the proprietary files come from the vendor repository and prepare-tree.sh fetches the rest.
-    # Single files, so that no README from the bundle replaces a tracked one.
-    for f in "$INP"/face/prebuilt/*.bin; do
-        [ -f "$f" ] && cp -a "$f" "$DT/face/prebuilt/"
-    done
+    # From the inputs bundle only the kernel slot (prebuilt-boot) is used, plus the face models for
+    # commits whose proprietary-files.txt does not list them yet (their face/face.mk reads
+    # face/prebuilt/). The proprietary files come from the vendor repository and prepare-tree.sh
+    # fetches the rest. Single files, so that no README from the bundle replaces a tracked one.
+    if [ -f "$DT/face/face.mk" ] && ! grep -q '^vendor/etc/gaokun3-face/' "$DT/proprietary-files.txt"; then
+        for f in "$INP"/face/prebuilt/*.bin; do
+            [ -f "$f" ] && cp -a "$f" "$DT/face/prebuilt/"
+        done
+    fi
     if [ "$LCREPO" = 1 ]; then
         bash "$G/scripts/prepare-tree.sh" "$SRC" || die "prepare-tree.sh failed"
     else

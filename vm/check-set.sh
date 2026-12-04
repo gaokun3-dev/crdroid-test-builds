@@ -33,12 +33,23 @@ out=$(python3 -I "$G/scripts/wifi/ath11k-board-alias.py" "$FW/ath11k/WCN6855/hw2
 [ "$(s "$MIC")" = 34a5fb58b694703c1db7b70f01b2cc56fc5283109ca9d3be4b8d6207a77e1654 ] && ok "micarray weights" || no "micarray"
 [ "$(s "$FW/qcom/sc8280xp/HUAWEI/gaokun3/audioreach-tplg.bin")" = 8f5f040b181eab482576b8c48c2bd5d55d8c9b4dfc364bc7f067fc07e3e10765 ] && ok "topology allows four channels" || no "topology"
 python3 -I "$G/scripts/fetch-denoise-blobs.py" --check "$D/denoise/prebuilt" >/dev/null 2>&1 && ok "denoise/prebuilt verified" || no "denoise/prebuilt"
-# face/face.mk (commits that have it): all four models present and matching the pinned hashes. face.mk
-# builds the ROM without face unlock when none is there; fail here so that it never goes missing silently.
+# Face models (commits that have face/face.mk): all four present and matching the pinned hashes. Older
+# commits take them from face/prebuilt/ (SHA-256 in face.mk, which builds the ROM without face unlock
+# when none is there: fail here so that they never go missing silently); newer ones from the vendor
+# repository (SHA-1 in proprietary-files.txt).
 if [ -f "$D/face/face.mk" ]; then
-  want=$(grep -oE '[a-z0-9_]+_v68\.bin:[0-9a-f]{64}' "$D/face/face.mk" | awk -F: '{print $2 "  ./" $1}' | LC_ALL=C sort -k2)
-  got=$(cd face/prebuilt 2>/dev/null && sha256sum ./*.bin 2>/dev/null | LC_ALL=C sort -k2)
-  [ -n "$want" ] && [ "$want" = "$got" ] && ok "face models ($(echo "$want" | wc -l))" || no "face models"
+  if grep -qE '_v68\.bin:[0-9a-f]{64}' "$D/face/face.mk"; then
+    want=$(grep -oE '[a-z0-9_]+_v68\.bin:[0-9a-f]{64}' "$D/face/face.mk" | awk -F: '{print $2 "  ./" $1}' | LC_ALL=C sort -k2)
+    got=$(cd face/prebuilt 2>/dev/null && sha256sum ./*.bin 2>/dev/null | LC_ALL=C sort -k2)
+    where=face/prebuilt
+  elif [ -n "$V" ]; then
+    want=$(sed -nE 's#^vendor/etc/gaokun3-face/([^|]+)\|([0-9a-f]{40})$#\2  ./\1#p' "$D/proprietary-files.txt" | LC_ALL=C sort -k2)
+    got=$(cd "$P/etc/gaokun3-face" 2>/dev/null && sha1sum ./*.bin 2>/dev/null | LC_ALL=C sort -k2)
+    where="the vendor repository"
+  else
+    want=; got=; where="no vendor repository"
+  fi
+  [ "$(printf '%s' "$want" | grep -c .)" = 4 ] && [ "$want" = "$got" ] && ok "face models (4, $where)" || no "face models ($where)"
 fi
 [ "$(s prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk)" = "$(cut -d' ' -f1 "$D/prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk.sha256")" ] && ok "fcitx5 APK" || no "fcitx5"
 v=$(head -1 prebuilt-gk3boot/version | tr -d '\r\n'); e=$(LC_ALL=C grep -ao "gk3boot-[A-Za-z0-9._+-]*" prebuilt-gk3boot/gk3boot.efi | sort -u | tr '\n' ' ')

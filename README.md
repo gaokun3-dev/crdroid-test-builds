@@ -73,7 +73,7 @@ GitHub Actions的arm64运行器（同一次运行中的另一个job，与上面�
 3. `gaokun-android`：从源码包检出指定提交。
 4. `inputs`：取回预置文件包并校验SHA256。包中有内核配方且未使用`--prebuilt-kernel`时，随即在后台编译内核与DTB（`vm/build-kernel.sh`），与后面的阶段同时进行。
 5. `repo-restore` / `repo-sync`：并行取回`.repo`缓存的8个分片，再执行`repo sync`。缓存不存在、取回失败或超过7天时，在构建期间以最低优先级上传新的一组分片，全部上传完成后才切换。
-6. `tree`：local manifest中有设备仓库（`device/huawei/gaokun3`）的提交，设备树由`repo sync`取得：从预置文件包放入人脸模型后运行gaokun-android的`scripts/prepare-tree.sh`（核对钉住的项目，下载gk3boot、fcitx5与降噪服务所需的文件，再应用补丁；local manifest尚未钉住gaokun3-dev/mesa的提交另由它重新生成Mesa，尚未钉住gaokun3-dev/libcamera的提交另由它准备libcamera），之后放入预置文件包中的`prebuilt-boot/`，其中的内核由`kernel`阶段替换。更早的提交从gaokun-android复制设备树与预置文件（早于gk3boot仓库的提交另复制`tools/gk3boot/core`），运行`crdroid-tree-fixes.py`、`setup-libcamera-tree.sh`和Mesa的`regen.sh`。
+6. `tree`：local manifest中有设备仓库（`device/huawei/gaokun3`）的提交，设备树由`repo sync`取得：`proprietary-files.txt`尚未列出人脸模型的提交先从预置文件包放入人脸模型，然后运行gaokun-android的`scripts/prepare-tree.sh`（核对钉住的项目，下载gk3boot、fcitx5与降噪服务所需的文件，再应用补丁；local manifest尚未钉住gaokun3-dev/mesa的提交另由它重新生成Mesa，尚未钉住gaokun3-dev/libcamera的提交另由它准备libcamera），之后放入预置文件包中的`prebuilt-boot/`，其中的内核由`kernel`阶段替换。更早的提交从gaokun-android复制设备树与预置文件（早于gk3boot仓库的提交另复制`tools/gk3boot/core`），运行`crdroid-tree-fixes.py`、`setup-libcamera-tree.sh`和Mesa的`regen.sh`。
 7. `kernel`：等待内核编译完成（失败时整个构建失败，不会退回预置的内核），替换`prebuilt-boot/`中的内核与DTB。
 8. `gk3boot`：设备树中有`prebuilt-gk3boot/gk3boot.lock`时（设备仓库总是有），按它从gk3boot仓库的release下载统一启动入口；早于gk3boot仓库、有`scripts/gk3boot/build-prebuilt.sh`且未使用`--prebuilt-gk3boot`的提交，等待arm64 job编译的统一启动入口（失败或40分钟内未完成时整个构建失败），校验其提交后替换`prebuilt-gk3boot/`中的三个文件。然后运行`vm/check-set.sh`检查预置文件；源码树中有vendor仓库时，专有文件在vendor仓库中检查。
 9. `ccache-restore`：等待ccache取回完成。
@@ -104,7 +104,7 @@ gk3boot拆分为独立仓库（[gaokun3-dev/gk3boot](https://github.com/gaokun3-
 
 ## 私有输入与存储
 
-不能公开分发的构建输入打包为预置文件包，存放在私有GCS桶中，不在本仓库里，只有构建实例的服务账号能读取。设备树由设备仓库提供的提交只从中取人脸模型、内核配方与`prebuilt-boot/`（未使用`--prebuilt-kernel`时其中的内核由`kernel`阶段替换）；更早的提交还从中取华为固件、传感器DSP文件、音效与麦克风阵列系数、降噪运行库与指纹TA，其中使用vendor仓库的提交构建时改用vendor仓库中的专有文件。
+不能公开分发的构建输入打包为预置文件包，存放在私有GCS桶中，不在本仓库里，只有构建实例的服务账号能读取。设备树由设备仓库提供的提交只从中取内核配方与`prebuilt-boot/`（未使用`--prebuilt-kernel`时其中的内核由`kernel`阶段替换），人脸模型尚未放入vendor仓库的提交另取人脸模型；更早的提交还从中取华为固件、传感器DSP文件、音效与麦克风阵列系数、降噪运行库与指纹TA，其中使用vendor仓库的提交构建时改用vendor仓库中的专有文件。
 
 | 位置 | 内容 | 保留 |
 |---|---|---|
