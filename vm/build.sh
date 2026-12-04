@@ -419,6 +419,14 @@ else
         || git clone -q https://git.libcamera.org/libcamera/libcamera.git "$W/libcamera" \
         || die "cannot clone libcamera"
 fi
+# Commits whose local manifest pins gaokun3-dev/crdroid-patches run its copy in the tree
+# (vendor/gaokun3-patches) of prepare-tree.sh and fetch-gk3boot.py; older commits carry them in scripts/.
+PS=$G/scripts
+if grep -q 'path="vendor/gaokun3-patches"' "$G/manifests/local_manifest_gaokun3.xml"; then
+    [ "$DEVREPO" = 1 ] || die "the local manifest pins gaokun3-dev/crdroid-patches but not the device tree repository"
+    PS=$SRC/vendor/gaokun3-patches/scripts
+    echo "patches: the repository pinned in the local manifest"
+fi
 DT=device/huawei/gaokun3
 INP=$W/inputs/$DT
 if [ "$DEVREPO" = 1 ]; then
@@ -433,7 +441,7 @@ if [ "$DEVREPO" = 1 ]; then
         done
     fi
     if [ "$LCREPO" = 1 ]; then
-        bash "$G/scripts/prepare-tree.sh" "$SRC" || die "prepare-tree.sh failed"
+        bash "$PS/prepare-tree.sh" "$SRC" || die "prepare-tree.sh failed"
     else
         bash "$G/scripts/prepare-tree.sh" "$SRC" --libcamera "$W/libcamera" || die "prepare-tree.sh failed"
     fi
@@ -509,7 +517,7 @@ stage gk3boot
 PG=$SRC/device/huawei/gaokun3/prebuilt-gk3boot
 if [ "$GMODE" = release ]; then
     # fetch-gk3boot.py also checks that the lock and the manifest pin the same commit.
-    python3 -I "$G/scripts/fetch-gk3boot.py" "$PG" || { GMODE=fetch-failed; die "cannot fetch the pinned gk3boot release"; }
+    python3 -I "$PS/fetch-gk3boot.py" "$PG" || { GMODE=fetch-failed; die "cannot fetch the pinned gk3boot release"; }
 elif [ "$GMODE" = building ]; then
     T0=$(date +%s)
     # The job is usually done by now; it may also still be waiting for a runner.

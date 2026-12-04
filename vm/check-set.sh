@@ -32,7 +32,10 @@ out=$(python3 -I "$G/scripts/wifi/ath11k-board-alias.py" "$FW/ath11k/WCN6855/hw2
 [ "$(s "$HISTEN")" = 338b774e70feeccd7718f9d2f25c5bfddf8254ddd2623fa25a778ffcaaf38a2e ] && ok "Histen engine" || no "Histen"
 [ "$(s "$MIC")" = 34a5fb58b694703c1db7b70f01b2cc56fc5283109ca9d3be4b8d6207a77e1654 ] && ok "micarray weights" || no "micarray"
 [ "$(s "$FW/qcom/sc8280xp/HUAWEI/gaokun3/audioreach-tplg.bin")" = 8f5f040b181eab482576b8c48c2bd5d55d8c9b4dfc364bc7f067fc07e3e10765 ] && ok "topology allows four channels" || no "topology"
-python3 -I "$G/scripts/fetch-denoise-blobs.py" --check "$D/denoise/prebuilt" >/dev/null 2>&1 && ok "denoise/prebuilt verified" || no "denoise/prebuilt"
+# The fetch script is in the patch repository (vendor/gaokun3-patches) for commits that pin it.
+FD=$G/scripts/fetch-denoise-blobs.py
+[ -f "$FD" ] || FD=$D/../../../vendor/gaokun3-patches/scripts/fetch-denoise-blobs.py
+python3 -I "$FD" --check "$D/denoise/prebuilt" >/dev/null 2>&1 && ok "denoise/prebuilt verified" || no "denoise/prebuilt"
 # Face models (commits that have face/face.mk): all four present and matching the pinned hashes. Older
 # commits take them from face/prebuilt/ (SHA-256 in face.mk, which builds the ROM without face unlock
 # when none is there: fail here so that they never go missing silently); newer ones from the vendor
