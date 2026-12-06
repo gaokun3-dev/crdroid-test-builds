@@ -456,6 +456,16 @@ else
     mkdir -p device/huawei
     cp -a "$G/$DT" device/huawei/
     cp -a "$INP/." "$DT/"
+    # The inputs bundle has no CatShare: fetch the release the device tree pins
+    # (prebuilt-apps/catshare/CatShare.apk.url and .sha256); commits without them skip this.
+    c=$DT/prebuilt-apps/catshare
+    if [ -f "$c/CatShare.apk.url" ] && [ ! -f "$c/CatShare.apk" ]; then
+        curl -fsSL --retry 3 -o "$c/CatShare.apk" "$(head -n 1 "$c/CatShare.apk.url")" \
+            || die "cannot download CatShare from $(head -n 1 "$c/CatShare.apk.url")"
+        ( cd "$c" && sha256sum -c --quiet CatShare.apk.sha256 ) \
+            || die "CatShare.apk does not match prebuilt-apps/catshare/CatShare.apk.sha256"
+        echo "CatShare: fetched $(cut -c1-16 "$c/CatShare.apk.sha256")"
+    fi
     # boot_control links libgk3core. Commits from before the gk3boot repository keep
     # its sources outside the device tree (tools/gk3boot/core); newer ones get it from
     # bootable/gk3boot through the local manifest.

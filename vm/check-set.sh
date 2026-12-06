@@ -55,6 +55,10 @@ if [ -f "$D/face/face.mk" ]; then
   [ "$(printf '%s' "$want" | grep -c .)" = 4 ] && [ "$want" = "$got" ] && ok "face models (4, $where)" || no "face models ($where)"
 fi
 [ "$(s prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk)" = "$(cut -d' ' -f1 "$D/prebuilt-apps/fcitx5/fcitx5-android-arm64-v8a.apk.sha256")" ] && ok "fcitx5 APK" || no "fcitx5"
+# CatShare: only commits whose device tree pins it (prebuilt-apps/catshare/).
+if [ -f prebuilt-apps/catshare/CatShare.apk.sha256 ]; then
+  [ "$(s prebuilt-apps/catshare/CatShare.apk)" = "$(cut -d' ' -f1 prebuilt-apps/catshare/CatShare.apk.sha256)" ] && ok "CatShare APK" || no "CatShare"
+fi
 v=$(head -1 prebuilt-gk3boot/version | tr -d '\r\n'); e=$(LC_ALL=C grep -ao "gk3boot-[A-Za-z0-9._+-]*" prebuilt-gk3boot/gk3boot.efi | sort -u | tr '\n' ' ')
 [ "$e" = "gk3boot-$v " ] && ok "gk3boot.efi version $v matches the embedded string" || no "gk3boot version '$v' vs '$e'"
 case "$v" in *.dirty*) no "gk3boot version is .dirty";; esac
