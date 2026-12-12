@@ -31,7 +31,20 @@ python3 -I "$G/scripts/extract-kconfig.py" prebuilt-boot/vmlinuz.efi | grep -x '
 out=$(python3 -I "$G/scripts/wifi/ath11k-board-alias.py" "$FW/ath11k/WCN6855/hw2.0/board-2.bin" --check 2>&1) && ok "board-2.bin: $out" || no "board-2.bin: $out"
 [ "$(s "$HISTEN")" = 338b774e70feeccd7718f9d2f25c5bfddf8254ddd2623fa25a778ffcaaf38a2e ] && ok "Histen engine" || no "Histen"
 [ "$(s "$MIC")" = 34a5fb58b694703c1db7b70f01b2cc56fc5283109ca9d3be4b8d6207a77e1654 ] && ok "micarray weights" || no "micarray"
-[ "$(s "$FW/qcom/sc8280xp/HUAWEI/gaokun3/audioreach-tplg.bin")" = 8f5f040b181eab482576b8c48c2bd5d55d8c9b4dfc364bc7f067fc07e3e10765 ] && ok "topology allows four channels" || no "topology"
+# Topology: one of the two four-channel versions that micarray/tplg-four-channel-capture.py knows.
+# Only the newer one has the DisplayPort front ends (MultiMedia5/6, hw:0,4/hw:0,5); a kernel with the
+# DisplayPort audio links (displayport-N-dai-link in the DTB) must not be paired with the older one,
+# or the HAL opens a PCM that does not exist once a monitor with audio is connected.
+case "$(s "$FW/qcom/sc8280xp/HUAWEI/gaokun3/audioreach-tplg.bin")" in
+  c92a816229e2edcbe5e4b873a01bbd3ef88c6a147ff8e7b214c641bbc8917095) ok "topology allows four channels (linux-firmware 466e500d, with DisplayPort)" ;;
+  8f5f040b181eab482576b8c48c2bd5d55d8c9b4dfc364bc7f067fc07e3e10765)
+    if grep -qa 'displayport-[0-9]-dai-link' prebuilt-boot/dtb/*.dtb 2>/dev/null; then
+      no "topology has no DisplayPort front ends, but the kernel has DisplayPort audio links"
+    else
+      ok "topology allows four channels (audioreach-topology fe7d4c4, without DisplayPort)"
+    fi ;;
+  *) no "topology" ;;
+esac
 # The fetch script is in the patch repository (vendor/gaokun3-patches) for commits that pin it.
 FD=$G/scripts/fetch-denoise-blobs.py
 [ -f "$FD" ] || FD=$D/../../../vendor/gaokun3-patches/scripts/fetch-denoise-blobs.py
