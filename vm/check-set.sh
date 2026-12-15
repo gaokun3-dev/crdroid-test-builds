@@ -72,16 +72,27 @@ fi
 if [ -f prebuilt-apps/catshare/CatShare.apk.sha256 ]; then
   [ "$(s prebuilt-apps/catshare/CatShare.apk)" = "$(cut -d' ' -f1 prebuilt-apps/catshare/CatShare.apk.sha256)" ] && ok "CatShare APK" || no "CatShare"
 fi
-v=$(head -1 prebuilt-gk3boot/version | tr -d '\r\n'); e=$(LC_ALL=C grep -ao "gk3boot-[A-Za-z0-9._+-]*" prebuilt-gk3boot/gk3boot.efi | sort -u | tr '\n' ' ')
+# gk3boot-<version> (androidboot.bootloader). Versions start with a digit, which keeps the second
+# stage's "gk3boot-second s1abi=2 <version>" marker out of the match.
+v=$(head -1 prebuilt-gk3boot/version | tr -d '\r\n'); e=$(LC_ALL=C grep -ao "gk3boot-[0-9][A-Za-z0-9._+-]*" prebuilt-gk3boot/gk3boot.efi | sort -u | tr '\n' ' ')
 [ "$e" = "gk3boot-$v " ] && ok "gk3boot.efi version $v matches the embedded string" || no "gk3boot version '$v' vs '$e'"
 case "$v" in *.dirty*) no "gk3boot version is .dirty";; esac
 lock=$D/prebuilt-gk3boot/gk3boot.lock
+# Every binary the lock lists must match it. From gk3boot 0.5.0 the lock lists gk3boot.efi and
+# gk3boot-stage1.efi (the executor is embedded in gk3boot.efi); older locks also list fastboot.img.
 if [ -f "$lock" ]; then
-  [ "$v" = "$(sed -n 's/^version=//p' "$lock")" ] && [ "$(s prebuilt-gk3boot/gk3boot.efi)" = "$(sed -n 's/^gk3boot.efi=//p' "$lock")" ] \
-    && [ "$(s prebuilt-gk3boot/fastboot.img)" = "$(sed -n 's/^fastboot.img=//p' "$lock")" ] \
-    && ok "gk3boot $v is the release pinned in gk3boot.lock" || no "gk3boot differs from gk3boot.lock"
+  lk=1; [ "$v" = "$(sed -n 's/^version=//p' "$lock")" ] || lk=0
+  for f in gk3boot.efi gk3boot-stage1.efi fastboot.img; do
+    want=$(sed -n "s/^$f=//p" "$lock"); [ -n "$want" ] || continue
+    [ "$(s prebuilt-gk3boot/$f)" = "$want" ] || lk=0
+  done
+  [ $lk = 1 ] && ok "gk3boot $v is the release pinned in gk3boot.lock" || no "gk3boot differs from gk3boot.lock"
 fi
 fb=prebuilt-gk3boot/fastboot.img
-[ "$(head -c2 $fb | od -An -tx1 | tr -d ' \n')" = 1f8b ] && gzip -t $fb && [ "$(stat -c %s $fb)" -le 4194304 ] && ok "fastboot.img gzip, $(stat -c %s $fb) bytes" || no "fastboot.img"
+if [ -f "$lock" ] && ! grep -q '^fastboot.img=' "$lock"; then
+  [ ! -e "$fb" ] && ok "no separate fastboot.img (embedded in gk3boot.efi)" || no "stray fastboot.img next to a gk3boot that embeds the executor"
+else
+  [ "$(head -c2 $fb | od -An -tx1 | tr -d ' \n')" = 1f8b ] && gzip -t $fb && [ "$(stat -c %s $fb)" -le 4194304 ] && ok "fastboot.img gzip, $(stat -c %s $fb) bytes" || no "fastboot.img"
+fi
 for x in $(find . -name '._*' -o -name .DS_Store); do no "junk file $x"; done
 exit $bad

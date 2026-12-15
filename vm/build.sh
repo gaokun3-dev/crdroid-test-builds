@@ -557,8 +557,10 @@ elif [ "$GMODE" = building ]; then
 fi
 G_VER=$(head -n 1 "$PG/version" | tr -d '\r\n')
 G_ESHA=$(sha256sum "$PG/gk3boot.efi" | cut -d' ' -f1)
-G_FSHA=$(sha256sum "$PG/fastboot.img" | cut -d' ' -f1)
-echo "gk3boot ($GMODE): version $G_VER, gk3boot.efi $G_ESHA, fastboot.img $G_FSHA"
+# gk3boot 0.5.0 on embeds the executor in gk3boot.efi (the boot image's second section): no fastboot.img
+G_FSHA=
+[ -f "$PG/fastboot.img" ] && G_FSHA=$(sha256sum "$PG/fastboot.img" | cut -d' ' -f1)
+echo "gk3boot ($GMODE): version $G_VER, gk3boot.efi $G_ESHA, fastboot.img ${G_FSHA:-none (embedded in gk3boot.efi)}"
 VD=
 [ -d "$SRC/vendor/huawei/gaokun3/proprietary" ] && VD=$SRC/vendor/huawei/gaokun3
 bash /opt/gk3/check-set.sh "$SRC/device/huawei/gaokun3" "$G" $VD || die "prebuilts check failed"
