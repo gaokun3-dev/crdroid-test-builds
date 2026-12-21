@@ -28,6 +28,8 @@
 
 只能构建已推送到gaokun-android、采用标准构建流与Linux 7.4内核的分支，尚未推送的提交需要先推送到一个分支。每个构建都会发布，名称中的提交与分支都可以在gaokun-android中查到；`dev`的构建标记为最新版本（Latest）。Actions的运行日志是公开的。
 
+在 `options` 中同时指定 `--candidate --version 1.1.0` 可生成待验收的候选草稿。该模式运行 `scripts/release.sh --no-build --dry-run`，保留同一批构建的安装镜像、校验清单和内核源码资料，草稿不会自动发布。下载后先执行 `sha256sum -c SHA256SUMS`。若有分片，执行 `cat super.img.zst.part-* > super.img.zst`，再执行 `sha256sum -c install-artifacts.sha256`。正式发布前仍须对该构建完成真机验收。
+
 构建选项：`--no-ccache`（不使用ccache，GCS中的缓存保持不变）、`--on-demand`（改用按需实例）、`--keep-on-fail`（构建失败时保留实例以便排查，6小时上限仍然生效）、`--version STR`（设置`GK3_VERSION`）、`--zone ZONE`（只尝试该可用区）。
 
 也可以用`gh`从命令行发起，效果与在网页上发起相同：

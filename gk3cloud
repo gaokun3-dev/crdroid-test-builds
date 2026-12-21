@@ -178,9 +178,10 @@ b64() { base64 -w0 "$1"; }
 #   --version STR      set GK3_VERSION (ro.vendor.gaokun3.version)
 #   --zone ZONE        try only this zone
 parse_build_opts() {
-    O_SPOT=1; O_KEEP=0; O_CCACHE=1; O_VERSION=; O_ZONES=$GK3C_ZONES
+    O_CANDIDATE=0; O_SPOT=1; O_KEEP=0; O_CCACHE=1; O_VERSION=; O_ZONES=$GK3C_ZONES
     while [ $# -gt 0 ]; do
         case $1 in
+            --candidate) O_CANDIDATE=1 ;;
             --on-demand) O_SPOT=0 ;;
             --keep-on-fail) O_KEEP=1 ;;
             --no-ccache) O_CCACHE=0 ;;
@@ -224,6 +225,7 @@ ensure_bundle() {
 # start_vm NAME SHA RELEASE_URL TOKEN_FILE: creates the build VM; sets VM_ZONE.
 start_vm() {
     local name=$1 sha=$2 release=$3 tokfile=$4 flags="" f
+    [ "$O_CANDIDATE" = 1 ] && flags+=" candidate"
     [ "$O_KEEP" = 1 ] && flags+=" keep-on-fail"
     [ "$O_SPOT" = 1 ] && flags+=" spot"
     [ "$O_CCACHE" = 0 ] && flags+=" no-ccache"
@@ -297,6 +299,10 @@ cmd_ci() {
     # Split on whitespace without globbing.
     read -r -a opts <<<"${IN_OPTIONS:-}"
     parse_build_opts "${opts[@]}"
+    if [ "$O_CANDIDATE" = 1 ]; then
+        [ -n "$O_VERSION" ] || die "--candidate requires --version"
+        git -C "$GK3C_REPO" cat-file -e "$sha:scripts/release.sh" || die "missing release.sh"
+    fi
 
     say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha") ($branch)"
     check_commit "$sha"
@@ -367,11 +373,19 @@ finish_release() {
     [ "$branch" = "$GK3C_SRC_BRANCH" ] && latest=true
     python3 -I "$HERE/release-notes.py" "$TMP/result.json" "$GK3C_SRC_REPO" "$sha" "$branch" \
         "$TMP/title" > "$TMP/notes.md" || return 1
+    if [ "$O_CANDIDATE" = 1 ]; then
+        printf 'Candidate %s (%s)\n' "$O_VERSION" "${sha:0:7}" > "$TMP/title" || return 1
+        printf '\nPending device acceptance. Do not publish this draft.\n' >> "$TMP/notes.md" || return 1
+    fi
     # Every edit of a draft repeats tag_name: GitHub resets a draft's tag to
     # "untagged-..." when an update leaves it out, and publishing then creates
     # that tag (which immutable releases keep for good).
     gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F body=@"$TMP/notes.md" \
         -f name="$(cat "$TMP/title")" >/dev/null || return 1
+    if [ "$O_CANDIDATE" = 1 ]; then
+        say "candidate $O_VERSION kept as draft $name ($id)"
+        return 0
+    fi
     tag=$(gh api -X PATCH "repos/$GK3C_GH_REPO/releases/$id" -f tag_name="$name" -F draft=false \
         -f make_latest="$latest" --jq .tag_name) || return 1
     [ "$tag" = "$name" ] || { echo "error: the release was published with tag $tag instead of $name" >&2; return 1; }
