@@ -2,10 +2,7 @@
 # Driver for the GCE build pipeline (see README.md).
 #
 #   gk3cloud setup                one-time project setup; safe to run again
-#   gk3cloud inputs DIR           upload a prebuilts bundle and make it the current one
 #   gk3cloud ci                   run one build (GitHub workflow only)
-#   gk3cloud ci-gk3boot           build gk3boot.efi and fastboot.img for that build
-#                                 (GitHub workflow, arm64 runner)
 #   gk3cloud log NAME [-f]        show the build log; -f follows until the run ends
 #   gk3cloud status               build VMs and the last results
 #   gk3cloud fetch NAME [DIR]     download a build's release assets and verify them
@@ -31,7 +28,6 @@ need_project() {
     P=$GK3C_PROJECT
     SA_EMAIL=$GK3C_SA@$P.iam.gserviceaccount.com
     DISPATCH_EMAIL=$GK3C_DISPATCH_SA@$P.iam.gserviceaccount.com
-    B_INPUTS=gs://$P-gk3-inputs
     B_CACHE=gs://$P-gk3-cache
     B_LOGS=gs://$P-gk3-logs
 }
@@ -90,7 +86,7 @@ cmd_setup() {
     bind_project "serviceAccount:$SA_EMAIL" "projects/$P/roles/$GK3C_ROLE"
 
     local b
-    for b in "$B_INPUTS" "$B_CACHE" "$B_LOGS"; do
+    for b in "$B_CACHE" "$B_LOGS"; do
         say "bucket $b"
         gcloud storage buckets describe "$b" >/dev/null 2>&1 \
             || gcloud storage buckets create "$b" --project "$P" --location "$GK3C_REGION" \
@@ -99,14 +95,12 @@ cmd_setup() {
     done
     printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}\n' > "$TMP/lc-logs.json"
     # A failed ccache upload can leave ccache.tar.part behind; a good one is moved away at once.
-    printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30,"matchesPrefix":["src/","gk3boot/"]}},{"action":{"type":"Delete"},"condition":{"age":1,"matchesPrefix":["ccache/ccache.tar.part"]}}]}\n' > "$TMP/lc-cache.json"
+    printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30,"matchesPrefix":["src/"]}},{"action":{"type":"Delete"},"condition":{"age":1,"matchesPrefix":["ccache/ccache.tar.part"]}}]}\n' > "$TMP/lc-cache.json"
     gcloud storage buckets update "$B_LOGS" --lifecycle-file "$TMP/lc-logs.json" >/dev/null
     gcloud storage buckets update "$B_CACHE" --lifecycle-file "$TMP/lc-cache.json" >/dev/null
     # Every build overwrites the caches (ccache up to 20 GB, .repo about 100 GB
     # weekly); with soft delete each replaced copy would stay billed for 7 days.
     gcloud storage buckets update "$B_CACHE" --clear-soft-delete >/dev/null
-    gcloud storage buckets add-iam-policy-binding "$B_INPUTS" --member "serviceAccount:$SA_EMAIL" \
-        --role roles/storage.objectViewer >/dev/null
     for b in "$B_CACHE" "$B_LOGS"; do
         gcloud storage buckets add-iam-policy-binding "$b" --member "serviceAccount:$SA_EMAIL" \
             --role roles/storage.objectAdmin >/dev/null
@@ -115,9 +109,8 @@ cmd_setup() {
     # The GitHub workflow acts as this account. compute.instanceAdmin.v1 covers
     # all instances and disks in this project (there are only build VMs); of
     # the service accounts it may attach only the build VMs' one. It reads the
-    # logs and the cache bucket (source bundles, .repo, ccache), may add source
-    # bundles, and has no access to the inputs bucket: only the build VMs read
-    # the proprietary prebuilts.
+    # logs and the cache bucket (source bundles, .repo, ccache) and may add
+    # source bundles.
     say "service account $DISPATCH_EMAIL (GitHub workflow)"
     gcloud iam service-accounts describe "$DISPATCH_EMAIL" --project "$P" >/dev/null 2>&1 \
         || gcloud iam service-accounts create "$GK3C_DISPATCH_SA" --project "$P" \
@@ -125,8 +118,6 @@ cmd_setup() {
     bind_project "serviceAccount:$DISPATCH_EMAIL" roles/compute.instanceAdmin.v1
     gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" --project "$P" \
         --member "serviceAccount:$DISPATCH_EMAIL" --role roles/iam.serviceAccountUser >/dev/null
-    gcloud storage buckets remove-iam-policy-binding "$B_INPUTS" --member "serviceAccount:$DISPATCH_EMAIL" \
-        --role roles/storage.objectViewer >/dev/null 2>&1 || true
     gcloud storage buckets add-iam-policy-binding "$B_LOGS" --member "serviceAccount:$DISPATCH_EMAIL" \
         --role roles/storage.objectViewer >/dev/null
     for r in roles/storage.objectViewer roles/storage.objectCreator; do
@@ -176,88 +167,46 @@ bind_project() {
     die "cannot bind $2 to $1"
 }
 
-# ------------------------------------------------------------------ inputs
-cmd_inputs() {
-    need_project
-    local dir=${1:?usage: gk3cloud inputs DIR} name
-    dir=$(cd "$dir" && pwd)
-    name=$(basename "$dir")
-    [ -f "$dir/SHA256SUMS" ] && [ -d "$dir/device/huawei/gaokun3" ] \
-        || die "$dir does not look like a prebuilts bundle (SHA256SUMS, device/huawei/gaokun3)"
-    ( cd "$dir/device/huawei/gaokun3" && sha256sum -c --quiet ../../../SHA256SUMS ) \
-        || die "$dir does not match its SHA256SUMS"
-    # kernel/: the recipe build-kernel.sh uses on the VM (optional).
-    if [ -d "$dir/kernel" ]; then
-        ( cd "$dir/kernel" && sha256sum -c --quiet SHA256SUMS ) \
-            || die "$dir/kernel does not match kernel/SHA256SUMS"
-    fi
-    say "uploading $name ($(du -sh "$dir" | cut -f1))"
-    local extra=(); [ -f "$dir/SOURCES.md" ] && extra+=(SOURCES.md); [ -d "$dir/kernel" ] && extra+=(kernel)
-    tar -C "$dir" --owner=0 --group=0 -cf - device SHA256SUMS "${extra[@]}" \
-        | zstd -q -T0 -19 | gcloud storage cp -q - "$B_INPUTS/prebuilts/$name.tar.zst"
-    echo "$name" | gcloud storage cp -q - "$B_INPUTS/prebuilts/CURRENT"
-    say "done; builds now use $name"
-}
-
 # ------------------------------------------------------------------ build helpers
 b64() { base64 -w0 "$1"; }
 
-# Build options shared by `build` and `ci`. Sets the O_* variables and FWD
-# (the options again, for the workflow). Values are checked here because the
-# workflow passes them on from its free-text input.
-# Build options (the workflow's "options" input):
+# Build options (the workflow's "options" input). Values are checked here
+# because the workflow passes them on from its free-text input:
 #   --on-demand        standard VM instead of Spot
 #   --keep-on-fail     keep the VM after a failed build (max-run-duration still applies)
 #   --no-ccache        build without ccache; the cache in GCS is left untouched
-#   --prebuilt-kernel  use the inputs bundle's prebuilt-boot instead of building the kernel
-#   --prebuilt-gk3boot use the inputs bundle's prebuilt-gk3boot instead of building gk3boot
-#                      (commits that pin a gk3boot release in gk3boot.lock ignore it)
 #   --version STR      set GK3_VERSION (ro.vendor.gaokun3.version)
-#   --inputs NAME      prebuilts bundle name (default: the last one uploaded)
 #   --zone ZONE        try only this zone
 parse_build_opts() {
-    O_SPOT=1; O_KEEP=0; O_CCACHE=1; O_PKERNEL=0; O_PGK3BOOT=0; O_VERSION=; O_INPUTS=; O_ZONES=$GK3C_ZONES; FWD=()
+    O_SPOT=1; O_KEEP=0; O_CCACHE=1; O_VERSION=; O_ZONES=$GK3C_ZONES
     while [ $# -gt 0 ]; do
         case $1 in
             --on-demand) O_SPOT=0 ;;
             --keep-on-fail) O_KEEP=1 ;;
             --no-ccache) O_CCACHE=0 ;;
-            --prebuilt-kernel) O_PKERNEL=1 ;;
-            --prebuilt-gk3boot) O_PGK3BOOT=1 ;;
             --version) O_VERSION=${2:?--version needs a value}
                 [[ $O_VERSION =~ ^[A-Za-z0-9._+-]+$ ]] || die "--version: only [A-Za-z0-9._+-]"
-                FWD+=("$1"); shift ;;
-            --inputs) O_INPUTS=${2:?--inputs needs a value}
-                [[ $O_INPUTS =~ ^[A-Za-z0-9._-]+$ ]] || die "--inputs: only [A-Za-z0-9._-]"
-                FWD+=("$1"); shift ;;
+                shift ;;
             --zone) O_ZONES=${2:?--zone needs a value}
                 [[ $O_ZONES =~ ^[a-z0-9-]+$ ]] || die "--zone: not a zone name"
-                FWD+=("$1"); shift ;;
+                shift ;;
             *) die "unknown option: $1" ;;
         esac
-        FWD+=("$1"); shift
+        shift
     done
 }
 
-# A broken XML in the device tree only fails minutes into a full build, so catch
-# it before starting a VM. Commits that take the device tree from its own
-# repository have none here: its CI and prepare-tree.sh check it.
-check_xml() {
-    git -C "$GK3C_REPO" cat-file -e "$1:device/huawei/gaokun3" 2>/dev/null || return 0
-    rm -rf "$TMP/dt"; mkdir -p "$TMP/dt"
-    git -C "$GK3C_REPO" archive "$1" device/huawei/gaokun3 | tar -x -C "$TMP/dt"
-    python3 -I - "$TMP/dt/device/huawei/gaokun3" <<'PY' || die "the device tree has XML files that do not parse"
-import sys, pathlib, xml.etree.ElementTree as ET
-root = pathlib.Path(sys.argv[1]); bad = 0
-for p in sorted(root.rglob("*.xml")):
-    if any(part in ("firmware", "hexagonrpcd-root", "prebuilt-boot") for part in p.parts):
-        continue
-    try:
-        ET.parse(p)
-    except ET.ParseError as e:
-        print("  bad XML: %s: %s" % (p.relative_to(root), e)); bad += 1
-sys.exit(1 if bad else 0)
-PY
+# Only commits on the standard 7.4 layout (pinned org repos + kernel-prepare.sh)
+# are supported; fail here before creating a draft release or a build VM.
+check_commit() {
+    local sha=$1 man
+    git -C "$GK3C_REPO" cat-file -e "$sha:scripts/kernel-prepare.sh" 2>/dev/null \
+        || die "commit ${sha:0:12} has no scripts/kernel-prepare.sh (only post-7.4 commits are supported)"
+    man=$(git -C "$GK3C_REPO" show "$sha:manifests/local_manifest_gaokun3.xml" 2>/dev/null) \
+        || die "commit ${sha:0:12} has no manifests/local_manifest_gaokun3.xml"
+    grep -q 'path="device/huawei/gaokun3"' <<<"$man" \
+        && grep -q 'path="vendor/gaokun3-patches"' <<<"$man" \
+        || die "commit ${sha:0:12} uses a pre-split local manifest (only the standard build layout is supported)"
 }
 
 # Ships the commit to the VM as a git bundle in GCS (one per commit, kept 30 days).
@@ -278,12 +227,10 @@ start_vm() {
     [ "$O_KEEP" = 1 ] && flags+=" keep-on-fail"
     [ "$O_SPOT" = 1 ] && flags+=" spot"
     [ "$O_CCACHE" = 0 ] && flags+=" no-ccache"
-    [ "$O_PKERNEL" = 1 ] && flags+=" prebuilt-kernel"
-    [ "$O_PGK3BOOT" = 1 ] && flags+=" prebuilt-gk3boot"
     {
         echo '#cloud-config'
         echo 'write_files:'
-        for f in build.sh build-kernel.sh repo-cache.sh gh-upload.py check-set.sh; do
+        for f in build.sh build-kernel.sh repo-cache.sh gh-upload.py; do
             printf '  - path: /opt/gk3/%s\n    permissions: "0755"\n    encoding: b64\n    content: %s\n' \
                 "$f" "$(b64 "$HERE/vm/$f")"
         done
@@ -292,10 +239,8 @@ start_vm() {
     } > "$TMP/user-data"
 
     local meta
-    meta="^;^gk3-commit=$sha;gk3-bundle=$B_CACHE/src/$sha.bundle;gk3-inputs-bucket=$B_INPUTS"
-    [ -n "$O_INPUTS" ] && meta+=";gk3-inputs-name=$O_INPUTS"
+    meta="^;^gk3-commit=$sha;gk3-bundle=$B_CACHE/src/$sha.bundle"
     meta+=";gk3-cache=$B_CACHE;gk3-logs=$B_LOGS;gk3-gh-release=$release;gk3-flags=${flags# }"
-    meta+=";gk3-gk3boot=$B_CACHE/gk3boot/$sha;gk3-run=$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}"
     [ -n "$O_VERSION" ] && meta+=";gk3-version=$O_VERSION"
     # --max-run-duration may still be beta-only in older gcloud releases.
     local create=(gcloud compute instances create)
@@ -337,36 +282,24 @@ start_vm() {
 
 # ------------------------------------------------------------------ ci (GitHub workflow)
 # Inputs come from the environment: IN_BRANCH (the gaokun-android branch),
-# IN_SHA (its latest commit, resolved once by the workflow's resolve job so
-# that both jobs build the same commit), IN_OPTIONS (build options).
-#
-# Both jobs of the workflow start with ci_resolve, which checks the
-# environment and the inputs and parses the build options: it sets CI_BRANCH
-# and CI_SHA.
-ci_resolve() {
-    [ "${GITHUB_ACTIONS:-}" = true ] || die "ci and ci-gk3boot run only in the GitHub workflow"
-    : "${GITHUB_RUN_ID:?}"
-    [ "${GITHUB_REPOSITORY:-}" = "$GK3C_GH_REPO" ] || die "this workflow belongs to $GK3C_GH_REPO"
-    need_project
-    need_repo
-    local opts=()
-    CI_BRANCH=${IN_BRANCH:-}; CI_SHA=${IN_SHA:-}
-    [[ $CI_BRANCH =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid branch: $CI_BRANCH"
-    [[ $CI_SHA =~ ^[0-9a-f]{40}$ ]] || die "invalid commit: $CI_SHA"
-    git -C "$GK3C_REPO" cat-file -e "$CI_SHA^{commit}" 2>/dev/null || die "commit $CI_SHA is not in the checkout"
-    # Split on whitespace without globbing.
-    read -r -a opts <<<"${IN_OPTIONS:-}"
-    parse_build_opts "${opts[@]}"
-}
-
+# IN_SHA (its latest commit, resolved by the workflow), IN_OPTIONS (build options).
 cmd_ci() {
     [ "${GITHUB_ACTIONS:-}" = true ] \
         || die "ci runs only in the GitHub workflow: it hands the run's own token to the build VM"
     : "${GH_TOKEN:?}" "${GITHUB_SHA:?}" "${GITHUB_SERVER_URL:?}"
-    ci_resolve
-    local branch=$CI_BRANCH sha=$CI_SHA
+    [ "${GITHUB_REPOSITORY:-}" = "$GK3C_GH_REPO" ] || die "this workflow belongs to $GK3C_GH_REPO"
+    need_project
+    need_repo
+    local branch=${IN_BRANCH:-} sha=${IN_SHA:-} opts=()
+    [[ $branch =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid branch: $branch"
+    [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "invalid commit: $sha"
+    git -C "$GK3C_REPO" cat-file -e "$sha^{commit}" 2>/dev/null || die "commit $sha is not in the checkout"
+    # Split on whitespace without globbing.
+    read -r -a opts <<<"${IN_OPTIONS:-}"
+    parse_build_opts "${opts[@]}"
+
     say "commit $(git -C "$GK3C_REPO" log -1 --format='%h %cs %s' "$sha") ($branch)"
-    check_xml "$sha"
+    check_commit "$sha"
     ensure_bundle "$sha"
 
     local name rel_url
@@ -424,53 +357,6 @@ PY
             "$GITHUB_SERVER_URL/$GK3C_GH_REPO/releases" >&2
         exit 1
     fi
-}
-
-# ------------------------------------------------------------------ ci-gk3boot (GitHub workflow)
-# Builds gk3boot.efi and fastboot.img for the commit of the same run with
-# gaokun-android's scripts/gk3boot/build-prebuilt.sh, natively on an arm64
-# runner while the build VM starts. The result goes to
-# $B_CACHE/gk3boot/<commit>/gk3boot.tar (also the script's log), which the VM
-# waits for in its gk3boot stage; this account may create objects there but
-# not replace them, so a tar that exists is used as it is. A failed attempt
-# leaves failed-<run id>-<attempt>.log instead. The script's own output stays
-# out of the public run log.
-cmd_ci_gk3boot() {
-    ci_resolve
-    if [ "$O_PGK3BOOT" = 1 ]; then
-        say "gk3boot: --prebuilt-gk3boot, nothing to build"
-        return
-    fi
-    [ "$(uname -m)" = aarch64 ] || die "ci-gk3boot runs on an arm64 runner"
-    : "${RUNNER_TEMP:?}"
-    local pre=$B_CACHE/gk3boot/$CI_SHA run=$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1} rc=0 t0=$SECONDS
-    # Not under $TMP: the build containers leave root-owned files in the tree.
-    local src=$RUNNER_TEMP/gk3boot-src out=$TMP/gk3boot log=$TMP/gk3boot.log
-    if gcloud storage objects describe "$pre/gk3boot.tar" >/dev/null 2>&1; then
-        say "gk3boot for ${CI_SHA:0:12}: built by an earlier run"
-        return
-    fi
-    git -C "$GK3C_REPO" worktree add --quiet --detach "$src" "$CI_SHA"
-    if [ -f "$src/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock" ] ||
-       grep -q 'path="device/huawei/gaokun3"' "$src/manifests/local_manifest_gaokun3.xml" 2>/dev/null; then
-        say "gk3boot: this commit pins a gk3boot release, which the VM downloads"
-        return
-    fi
-    if [ ! -f "$src/scripts/gk3boot/build-prebuilt.sh" ]; then
-        say "gk3boot: this commit has no scripts/gk3boot/build-prebuilt.sh; the VM uses the inputs bundle's prebuilt-gk3boot"
-        return
-    fi
-    say "gk3boot: building for ${CI_SHA:0:12} on $(uname -m)"
-    bash "$src/scripts/gk3boot/build-prebuilt.sh" "$out" > "$log" 2>&1 || rc=$?
-    if [ "$rc" != 0 ]; then
-        gcloud storage cp -q "$log" "$pre/failed-$run.log" || echo "warning: cannot upload the build log" >&2
-        die "gk3boot build failed after $((SECONDS - t0)) s (exit $rc); the VM shows the end of its log"
-    fi
-    echo "$CI_SHA" > "$out/commit"
-    cp "$log" "$out/gk3boot.log"
-    tar -cf "$TMP/gk3boot.tar" -C "$out" gk3boot.efi fastboot.img version commit gk3boot.log
-    gcloud storage cp -q "$TMP/gk3boot.tar" "$pre/gk3boot.tar"
-    say "gk3boot $(head -n 1 "$out/version" | tr -cd 'A-Za-z0-9._+-') built in $((SECONDS - t0)) s"
 }
 
 # finish_release ID NAME SHA BRANCH: title, notes, and publication; builds of
@@ -588,10 +474,15 @@ elif ks == "building":
 g = r.get("gk3boot") or {}
 gs = g.get("source")
 if gs in ("built", "prebuilt", "release"):
-    print("gk3boot: %s %s, gk3boot.efi %s, fastboot.img %s" % (
+    extra = ""
+    if g.get("stage1_sha256"):
+        extra = ", gk3boot-stage1.efi %s" % g["stage1_sha256"][:12]
+    elif g.get("fastboot_sha256"):
+        extra = ", fastboot.img %s" % g["fastboot_sha256"][:12]
+    print("gk3boot: %s %s, gk3boot.efi %s%s" % (
         {"built": "built", "prebuilt": "prebuilt from the inputs bundle",
          "release": "pinned release"}[gs], g.get("version"),
-        (g.get("efi_sha256") or "?")[:12], (g.get("fastboot_sha256") or "?")[:12]))
+        (g.get("efi_sha256") or "?")[:12], extra))
 elif gs == "failed":
     print("gk3boot: build failed (gk3boot.log in the logs bucket)")
 elif gs == "fetch-failed":
@@ -686,7 +577,6 @@ cmd_kill() {
 # branch exits, so nothing after it is ever read from a changed file.
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
-    setup|inputs|ci|log|status|fetch|kill) "cmd_$cmd" "$@"; exit ;;
-    ci-gk3boot) cmd_ci_gk3boot "$@"; exit ;;
+    setup|ci|log|status|fetch|kill) "cmd_$cmd" "$@"; exit ;;
     *) sed -n '2,/^# Output is plain ASCII/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -6,28 +6,21 @@
 # in gk3cloud). All parameters come from instance metadata:
 #   gk3-commit     gaokun-android commit to build (full SHA)
 #   gk3-bundle     gs:// URL of a git bundle that contains gk3-commit
-#   gk3-inputs-bucket  gs:// bucket holding prebuilts/<name>.tar.zst and prebuilts/CURRENT
-#   gk3-inputs-name    optional prebuilts bundle name (default: the one named in CURRENT)
 #   gk3-cache      gs:// bucket for the .repo cache and the ccache
 #   gk3-logs       gs:// bucket for logs and result.json
 #   gk3-gh-release API URL of the (draft) GitHub release that takes the artifacts
 #   gk3-gh-token   GitHub token that may upload to it: the token of the workflow
 #                  run that started this VM, valid only while that run lasts
-#   gk3-flags      space-separated: keep-on-fail spot no-ccache prebuilt-kernel prebuilt-gk3boot
+#   gk3-flags      space-separated: keep-on-fail spot no-ccache
 #   gk3-version    optional GK3_VERSION (ro.vendor.gaokun3.version)
-#   gk3-gk3boot    gs:// prefix where the workflow's arm64 job leaves gk3boot.tar
-#   gk3-run        <run id>-<attempt> of that workflow run (names its failure log)
 #
-# The recipe follows gaokun-android docs/BUILDING.zh-CN.md (commits before
-# gaokun3-dev/mesa also regenerate Mesa, docs/dev/mesa-a17.md). The kernel
-# and DTB are built here from the same gaokun-android commit (build-kernel.sh,
-# recipe in kernel/ of the inputs bundle) unless prebuilt-kernel is set;
-# gk3boot.efi and fastboot.img
-# come from the gk3boot release pinned in prebuilt-gk3boot/gk3boot.lock (always, when the
-# device tree is its own repository), or, for
-# commits from before the gk3boot repository, from the workflow's arm64 job
-# (gk3cloud ci-gk3boot), which builds them from the same commit, unless
-# prebuilt-gk3boot is set (ignored for commits with the lock). Output is plain ASCII.
+# The recipe follows gaokun-android docs/BUILDING.zh-CN.md (the standard 7.4
+# layout): the kernel and DTB are built here from the same gaokun-android commit
+# (build-kernel.sh -> scripts/kernel-prepare.sh) in parallel with repo sync,
+# placed into prebuilt-boot/, and then vendor/gaokun3-patches/scripts/prepare-tree.sh
+# checks the pinned repositories, the kernel, XML files, and fetches gk3boot,
+# fcitx5, CatShare, denoise blobs and applies the AOSP/crDroid patch queue.
+# Output is plain ASCII (apart from prepare-tree.sh).
 
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
@@ -45,16 +38,11 @@ ZONE=$(md instance/zone); ZONE=${ZONE##*/}
 MACHINE=$(md instance/machine-type); MACHINE=${MACHINE##*/}
 COMMIT=$(attr gk3-commit)
 BUNDLE=$(attr gk3-bundle)
-INPUTS_B=$(attr gk3-inputs-bucket)
-INPUTS_NAME=$(attr gk3-inputs-name)
-INPUTS=
 CACHE=$(attr gk3-cache)
 LOGS="$(attr gk3-logs)/$NAME"
 GH_RELEASE=$(attr gk3-gh-release)
 FLAGS=" $(attr gk3-flags) "
 GK3_VER=$(attr gk3-version)
-GK3B_URL=$(attr gk3-gk3boot)
-RUN=$(attr gk3-run)
 has() { [[ $FLAGS == *" $1 "* ]]; }
 
 W=/build                       # local SSD (RAID0)
@@ -77,8 +65,8 @@ USE_CC=1; has no-ccache && USE_CC=0
 STAGE=boot; STAGE_T=$(date +%s); TIMES=()
 STATUS=failed; RC=1; DONE=0; CACHE_HIT=0; CACHE_PID=; PUSH_PID=
 CC_SRC=empty; CC_RESTORE_PID=; CC_PID=; CC_T0=   # CC_SRC: empty restoring restored failed
-KMODE=; KERNEL_PID=; K_REL=; K_SRC=; K_VSHA=; K_DSHA=; K_DIFF=; K_FUZZ=   # KMODE: prebuilt building built failed
-GMODE=; G_VER=; G_ESHA=; G_FSHA=   # gk3boot; GMODE as KMODE
+KMODE=; KERNEL_PID=; K_REL=; K_SRC=; K_VSHA=; K_DSHA=   # KMODE: building built failed
+GMODE=; G_VER=; G_ESHA=; G_S1SHA=   # gk3boot (always pinned release via prepare-tree.sh)
 BUILD_UTC=; SPL=
 mkdir -p "$STATE"
 
@@ -97,9 +85,8 @@ write_result() {
     GK3_FLAGS=$FLAGS GK3_STATUS=$STATUS GK3_RC=$RC GK3_FAILED_STAGE=$1 \
     GK3_CACHE_HIT=$CACHE_HIT GK3_BUILD_UTC=$BUILD_UTC GK3_SPL=$SPL GK3_RELEASE=$GH_RELEASE \
     GK3_CCACHE=$USE_CC GK3_CC_SRC=$CC_SRC GK3_KMODE=$KMODE GK3_K_REL=$K_REL GK3_K_SRC=$K_SRC \
-    GK3_K_VSHA=$K_VSHA GK3_K_DSHA=$K_DSHA GK3_K_DIFF=$K_DIFF GK3_K_FUZZ=$K_FUZZ \
-    GK3_GMODE=$GMODE GK3_G_VER=$G_VER GK3_G_ESHA=$G_ESHA GK3_G_FSHA=$G_FSHA \
-    GK3_INPUTS=$([ -n "$INPUTS" ] && basename "$INPUTS" .tar.zst) \
+    GK3_K_VSHA=$K_VSHA GK3_K_DSHA=$K_DSHA \
+    GK3_GMODE=$GMODE GK3_G_VER=$G_VER GK3_G_ESHA=$G_ESHA GK3_G_S1SHA=$G_S1SHA \
     GK3_STATE=$STATE python3 -I - > "$STATE/result.json" <<'PY'
 import json, os
 e = os.environ
@@ -132,11 +119,9 @@ if os.path.exists(p):
               files=s.get("files_in_cache", 0))
 kern = {"source": e["GK3_KMODE"] or None, "release": e["GK3_K_REL"] or None,
         "tree": e["GK3_K_SRC"] or None,
-        "vmlinuz_sha256": e["GK3_K_VSHA"] or None, "dtb_sha256": e["GK3_K_DSHA"] or None,
-        "config_diff_lines": int(e["GK3_K_DIFF"]) if e["GK3_K_DIFF"].isdigit() else None,
-        "patch_fuzz": int(e["GK3_K_FUZZ"]) if e["GK3_K_FUZZ"].isdigit() else None}
+        "vmlinuz_sha256": e["GK3_K_VSHA"] or None, "dtb_sha256": e["GK3_K_DSHA"] or None}
 gk3b = {"source": e["GK3_GMODE"] or None, "version": e["GK3_G_VER"] or None,
-        "efi_sha256": e["GK3_G_ESHA"] or None, "fastboot_sha256": e["GK3_G_FSHA"] or None}
+        "efi_sha256": e["GK3_G_ESHA"] or None, "stage1_sha256": e["GK3_G_S1SHA"] or None}
 print(json.dumps({
     "name": e["GK3_NAME"], "zone": e["GK3_ZONE"], "machine": e["GK3_MACHINE"],
     "commit": e["GK3_COMMIT"], "flags": e["GK3_FLAGS"].split(),
@@ -145,7 +130,7 @@ print(json.dumps({
     "repo_cache_hit": e["GK3_CACHE_HIT"] == "1",
     "build_utc": e["GK3_BUILD_UTC"] or None, "security_patch": e["GK3_SPL"] or None,
     "release": e["GK3_RELEASE"] or None,
-    "inputs": e["GK3_INPUTS"] or None, "ccache": cc, "kernel": kern, "gk3boot": gk3b,
+    "ccache": cc, "kernel": kern, "gk3boot": gk3b,
     "timings": timings, "files": files,
 }, indent=1))
 PY
@@ -182,9 +167,8 @@ finish() {
     if [ "$KMODE" = building ] && kill -0 "$KERNEL_PID" 2>/dev/null; then
         kill -- -"$KERNEL_PID" 2>/dev/null; sleep 2
     fi
-    [ -f "$W/gk3boot.log" ] && gcloud storage cp -q "$W/gk3boot.log" "$LOGS/gk3boot.log"
     if [ -d "$W/kernel" ]; then
-        ( cd "$W" && tar -cf "$W/kernel-logs.tar" kernel.log $(ls kernel/*.log kernel/config-diff.txt kernel/kernel-config.txt 2>/dev/null) )
+        ( cd "$W" && tar -cf "$W/kernel-logs.tar" kernel.log $(ls kernel/*.log kernel/kernel-config.txt 2>/dev/null) )
         # tar exits 1 when a file changed while it was read; the archive is still usable.
         [ $? -le 1 ] && zstd -q -f -T0 "$W/kernel-logs.tar" -o "$W/kernel-logs.tar.zst" \
             && gcloud storage cp -q "$W/kernel-logs.tar.zst" "$LOGS/kernel-logs.tar.zst"
@@ -245,12 +229,9 @@ if ! command -v gcloud >/dev/null; then
     "${APT[@]}" update >/dev/null
     "${APT[@]}" install google-cloud-cli >/dev/null
 fi
-# AOSP/LineageOS host packages, plus what the gaokun-android scripts check for:
-# meson/ninja/pkg-config/ply/yaml/libyaml (libcamera generation, commits before
-# gaokun3-dev/libcamera), cabextract
-# (fetch-denoise-blobs.py), python3 >= 3.11 (Mesa regeneration, commits
-# before gaokun3-dev/mesa), libclang (bindgen
-# for the kernel's Rust code, build-kernel.sh).
+# AOSP/LineageOS host packages, plus what the gaokun-android scripts need:
+# cabextract (fetch-denoise-blobs.py) and libclang-dev (bindgen for Linux 7.4's
+# Rust binder, build-kernel.sh).
 # no-ccache leaves ccache out: crDroid's envsetup.sh enables it whenever it is
 # installed.
 EXTRA_PKGS=()
@@ -260,8 +241,7 @@ EXTRA_PKGS=()
     build-essential g++-multilib gcc-multilib lib32readline-dev lib32z1-dev zlib1g-dev \
     libncurses-dev lib32ncurses-dev libssl-dev libelf-dev dwarves libxml2 libxml2-utils \
     xsltproc squashfs-tools imagemagick fontconfig python3 python-is-python3 \
-    python3-yaml python3-ply python3-jinja2 meson ninja-build pkg-config libyaml-dev \
-    cabextract libclang-dev >/dev/null
+    python3-yaml pkg-config cabextract libclang-dev >/dev/null
 curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
 chmod 755 /usr/local/bin/repo
 git config --global user.name Akisaira
@@ -310,64 +290,18 @@ git init -q "$G"
 git -C "$G" fetch -q "$W/src.bundle" '+refs/*:refs/bundle/*'
 git -C "$G" checkout -q --detach "$COMMIT"
 echo "gaokun-android: $(git -C "$G" log -1 --format='%h %cs %s')"
-# Commits whose local manifest has the device tree repository: repo sync checks it out and
-# scripts/prepare-tree.sh prepares the tree. Older commits carry device/huawei/gaokun3 themselves.
-DEVREPO=0
-if grep -q 'path="device/huawei/gaokun3"' "$G/manifests/local_manifest_gaokun3.xml"; then
-    DEVREPO=1
-    echo "device tree: the repository pinned in the local manifest"
-fi
+[ -f "$G/scripts/kernel-prepare.sh" ] \
+    || die "commit $COMMIT lacks scripts/kernel-prepare.sh (only post-7.4 commits are supported)"
+grep -q 'path="device/huawei/gaokun3"' "$G/manifests/local_manifest_gaokun3.xml" \
+    && grep -q 'path="vendor/gaokun3-patches"' "$G/manifests/local_manifest_gaokun3.xml" \
+    || die "commit $COMMIT uses a pre-split local manifest (only the standard build layout is supported)"
 
-# Commits with prebuilt-gk3boot/gk3boot.lock take gk3boot from the pinned release
-# of the gk3boot repository. Older commits: gk3boot is built by the workflow's
-# arm64 job while this VM starts, and the gk3boot stage waits for it right before
-# the prebuilts check; commits before build-prebuilt.sh use the inputs bundle's
-# prebuilt-gk3boot (so does that job).
-if [ "$DEVREPO" = 1 ] || [ -f "$G/device/huawei/gaokun3/prebuilt-gk3boot/gk3boot.lock" ]; then
-    # device.mk refuses any other version, so the inputs bundle's copy cannot be used.
-    # (The device tree repository always has the lock.)
-    GMODE=release
-    echo "gk3boot: the release pinned in prebuilt-gk3boot/gk3boot.lock"
-    has prebuilt-gk3boot && echo "gk3boot: prebuilt-gk3boot ignored: this commit pins a gk3boot release"
-elif has prebuilt-gk3boot; then
-    GMODE=prebuilt
-    echo "gk3boot: using prebuilt-gk3boot from the inputs bundle (prebuilt-gk3boot)"
-elif [ -f "$G/scripts/gk3boot/build-prebuilt.sh" ]; then
-    [ -n "$GK3B_URL" ] && [ -n "$RUN" ] || die "gk3-gk3boot or gk3-run missing from the metadata"
-    GMODE=building
-    echo "gk3boot: built by the workflow's arm64 job"
-else
-    GMODE=prebuilt
-    echo "WARNING: this commit has no scripts/gk3boot/build-prebuilt.sh; using the inputs bundle's prebuilt-gk3boot"
-fi
-
-stage inputs
-# Resolved here: only this VM's account may read the inputs bucket.
-[ -n "$INPUTS_NAME" ] || INPUTS_NAME=$(gcloud storage cat "$INPUTS_B/prebuilts/CURRENT" | tr -d '\n')
-[[ $INPUTS_NAME =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid prebuilts bundle name: $INPUTS_NAME"
-INPUTS=$INPUTS_B/prebuilts/$INPUTS_NAME.tar.zst
-mkdir -p "$W/inputs"
-gcloud storage cat "$INPUTS" | zstd -dc | tar -x -C "$W/inputs"
-( cd "$W/inputs/device/huawei/gaokun3" && sha256sum -c --quiet ../../../SHA256SUMS ) \
-    || die "prebuilts bundle does not match its SHA256SUMS"
-echo "prebuilts: $(basename "$INPUTS"), $(wc -l < "$W/inputs/SHA256SUMS") files verified"
-
-# The kernel needs only the checkout and the inputs: build it behind the source
-# and tree stages, and wait for it in the kernel stage right before the build.
-if has prebuilt-kernel; then
-    KMODE=prebuilt
-    echo "kernel: using prebuilt-boot from the inputs bundle (prebuilt-kernel)"
-elif [ -f "$W/inputs/kernel/recipe.env" ]; then
-    ( cd "$W/inputs/kernel" && sha256sum -c --quiet SHA256SUMS ) \
-        || die "kernel recipe does not match kernel/SHA256SUMS"
-    KMODE=building
-    echo "kernel: building in the background (kernel.log)"
-    setsid nice -n 5 bash /opt/gk3/build-kernel.sh "$W/inputs/kernel" "$G" "$W/kernel" > "$W/kernel.log" 2>&1 &
-    KERNEL_PID=$!
-else
-    KMODE=prebuilt
-    echo "WARNING: the inputs bundle has no kernel recipe; using its prebuilt-boot"
-fi
+# The kernel needs only the gaokun-android checkout: build it in parallel with
+# repo-restore / repo-sync and wait for it before prepare-tree.sh.
+KMODE=building
+echo "kernel: building in the background (kernel.log)"
+setsid nice -n 5 bash /opt/gk3/build-kernel.sh "$G" "$W/kernel" > "$W/kernel.log" 2>&1 &
+KERNEL_PID=$!
 
 stage repo-restore
 mkdir -p "$SRC"
@@ -375,10 +309,8 @@ CACHE_REFRESH=1
 rc=0; bash /opt/gk3/repo-cache.sh restore "$REPO_CACHE" "$SRC" "$W" || rc=$?
 case $rc in
     0)  CACHE_HIT=1
-        kind=$(sed -n 's/^KIND=//p' "$W/repo-cache.state")
         age=$(sed -n 's/^AGE=//p' "$W/repo-cache.state")
-        # A single-object cache is refreshed at once, which converts it to shards.
-        if [ "$kind" = sharded ] && [ "${age:-0}" -lt "$CACHE_MAX_AGE" ]; then CACHE_REFRESH=0; fi ;;
+        if [ "${age:-0}" -lt "$CACHE_MAX_AGE" ]; then CACHE_REFRESH=0; fi ;;
     2)  echo "repo cache: none, syncing from scratch" ;;
     *)  echo "WARNING: repo cache restore failed; syncing from scratch"
         rm -rf "$SRC/.repo" ;;
@@ -402,84 +334,47 @@ done
 repo manifest -r -o "$W/crdroid-manifest.xml"
 du -sh .repo | cut -f1 | sed 's/^/.repo size: /'
 
+# ---------------------------------------------------------------- kernel
+# Wait for the background kernel build and place vmlinuz.efi + DTB into
+# prebuilt-boot/ before prepare-tree.sh runs, so prepare-tree.sh validates the
+# freshly built kernel (DTB count, fingerprint driver, pull-mode audio patches)
+# along with all pinned repos and fetched inputs.
+stage kernel
+T0=$(date +%s)
+if ! wait "$KERNEL_PID"; then
+    KMODE=failed
+    # The tails of the gaokun-android scripts' logs in it are not ASCII.
+    tail -n 40 "$W/kernel.log" | LC_ALL=C sed 's/[^[:print:][:space:]]/?/g'
+    die "kernel build failed (kernel-logs.tar.zst)"
+fi
+KMODE=built
+grep -a -E '^(== |rustc |bindgen |tree |config generated|WARNING|compiler warnings|BakaSU |KERNEL_)' "$W/kernel.log"
+echo "kernel: waited $(( $(date +%s) - T0 )) s"
+K_REL=$(sed -n 's/^KERNEL_RELEASE=//p' "$W/kernel.log")
+K_SRC=$(sed -n 's/^KERNEL_SOURCE=//p' "$W/kernel.log")
+PB=$SRC/device/huawei/gaokun3/prebuilt-boot
+rm -rf "$PB/dtb"
+mkdir -p "$PB/dtb"
+cp "$W/kernel/vmlinuz.efi" "$PB/vmlinuz.efi"
+cp "$W/kernel/gaokun3.dtb" "$PB/dtb/gaokun3.dtb"
+K_VSHA=$(sha256sum "$PB/vmlinuz.efi" | cut -d' ' -f1)
+K_DSHA=$(sha256sum "$PB/dtb/gaokun3.dtb" | cut -d' ' -f1)
+echo "kernel (built): vmlinuz.efi $K_VSHA, gaokun3.dtb $K_DSHA"
+
 # ---------------------------------------------------------------- tree preparation
 stage tree
 cd "$SRC"
-# Commits whose local manifest pins gaokun3-dev/libcamera get external/libcamera from repo sync
-# (prepare-tree.sh checks it). Older commits replace it with upstream libcamera + patches/libcamera.
-LCREPO=0
-if grep -q 'name="gaokun3-dev/libcamera"' "$G/manifests/local_manifest_gaokun3.xml"; then
-    [ "$DEVREPO" = 1 ] || die "the local manifest pins gaokun3-dev/libcamera but not the device tree repository"
-    LCREPO=1
-    echo "libcamera: the repository pinned in the local manifest"
-else
-    LC_PIN=$(sed -n 's/^PIN=\([0-9a-f]\{40\}\).*/\1/p' "$G/scripts/camera/setup-libcamera-tree.sh")
-    [ -n "$LC_PIN" ] || die "cannot read the libcamera PIN from setup-libcamera-tree.sh"
-    git clone -q https://gitlab.freedesktop.org/camera/libcamera.git "$W/libcamera" \
-        || git clone -q https://git.libcamera.org/libcamera/libcamera.git "$W/libcamera" \
-        || die "cannot clone libcamera"
-fi
-# Commits whose local manifest pins gaokun3-dev/crdroid-patches run its copy in the tree
-# (vendor/gaokun3-patches) of prepare-tree.sh and fetch-gk3boot.py; older commits carry them in scripts/.
-PS=$G/scripts
-if grep -q 'path="vendor/gaokun3-patches"' "$G/manifests/local_manifest_gaokun3.xml"; then
-    [ "$DEVREPO" = 1 ] || die "the local manifest pins gaokun3-dev/crdroid-patches but not the device tree repository"
-    PS=$SRC/vendor/gaokun3-patches/scripts
-    echo "patches: the repository pinned in the local manifest"
-fi
-DT=device/huawei/gaokun3
-INP=$W/inputs/$DT
-if [ "$DEVREPO" = 1 ]; then
-    git -C "$DT" rev-parse --git-dir >/dev/null 2>&1 || die "$DT is not a checkout of the device tree repository"
-    # From the inputs bundle only the kernel slot (prebuilt-boot) is used, plus the face models for
-    # commits whose proprietary-files.txt does not list them yet (their face/face.mk reads
-    # face/prebuilt/). The proprietary files come from the vendor repository and prepare-tree.sh
-    # fetches the rest. Single files, so that no README from the bundle replaces a tracked one.
-    if [ -f "$DT/face/face.mk" ] && ! grep -q '^vendor/etc/gaokun3-face/' "$DT/proprietary-files.txt"; then
-        for f in "$INP"/face/prebuilt/*.bin; do
-            [ -f "$f" ] && cp -a "$f" "$DT/face/prebuilt/"
-        done
-    fi
-    if [ "$LCREPO" = 1 ]; then
-        bash "$PS/prepare-tree.sh" "$SRC" || die "prepare-tree.sh failed"
-    else
-        bash "$G/scripts/prepare-tree.sh" "$SRC" --libcamera "$W/libcamera" || die "prepare-tree.sh failed"
-    fi
-    # After prepare-tree.sh, which would check the bundle's kernel; the kernel stage replaces it.
-    [ -f "$INP/prebuilt-boot/vmlinuz.efi" ] && [ -d "$INP/prebuilt-boot/dtb" ] \
-        || die "the inputs bundle has no prebuilt-boot/vmlinuz.efi and dtb/"
-    cp -a "$INP/prebuilt-boot/vmlinuz.efi" "$DT/prebuilt-boot/"
-    rm -rf "$DT/prebuilt-boot/dtb"
-    cp -a "$INP/prebuilt-boot/dtb" "$DT/prebuilt-boot/"
-else
-    rm -rf "$DT"
-    mkdir -p device/huawei
-    cp -a "$G/$DT" device/huawei/
-    cp -a "$INP/." "$DT/"
-    # The inputs bundle has no CatShare: fetch the release the device tree pins
-    # (prebuilt-apps/catshare/CatShare.apk.url and .sha256); commits without them skip this.
-    c=$DT/prebuilt-apps/catshare
-    if [ -f "$c/CatShare.apk.url" ] && [ ! -f "$c/CatShare.apk" ]; then
-        curl -fsSL --retry 3 -o "$c/CatShare.apk" "$(head -n 1 "$c/CatShare.apk.url")" \
-            || die "cannot download CatShare from $(head -n 1 "$c/CatShare.apk.url")"
-        ( cd "$c" && sha256sum -c --quiet CatShare.apk.sha256 ) \
-            || die "CatShare.apk does not match prebuilt-apps/catshare/CatShare.apk.sha256"
-        echo "CatShare: fetched $(cut -c1-16 "$c/CatShare.apk.sha256")"
-    fi
-    # boot_control links libgk3core. Commits from before the gk3boot repository keep
-    # its sources outside the device tree (tools/gk3boot/core); newer ones get it from
-    # bootable/gk3boot through the local manifest.
-    if [ -d "$G/tools/gk3boot/core" ]; then
-        cp -a "$G/tools/gk3boot/core" "$DT/gk3core"
-    else
-        [ -f bootable/gk3boot/core/Android.bp ] || die "neither tools/gk3boot/core nor bootable/gk3boot is there"
-    fi
-    python3 "$G/scripts/crdroid-tree-fixes.py" "$SRC" || die "crdroid-tree-fixes.py failed"
-    bash "$G/scripts/camera/setup-libcamera-tree.sh" "$SRC" "$W/libcamera" \
-        || die "setup-libcamera-tree.sh failed"
-    bash "$G/scripts/mesa-a17/regen.sh" "$SRC/external/mesa3d" --allow-crdroid-tree --tree "$SRC" \
-        || die "mesa regen.sh failed"
-fi
+bash vendor/gaokun3-patches/scripts/prepare-tree.sh "$SRC" \
+    --manifest "$G/manifests/local_manifest_gaokun3.xml" \
+    || die "prepare-tree.sh failed"
+
+PG=$SRC/device/huawei/gaokun3/prebuilt-gk3boot
+GMODE=release
+G_VER=$(head -n 1 "$PG/version" | tr -d '\r\n')
+G_ESHA=$(sha256sum "$PG/gk3boot.efi" | cut -d' ' -f1)
+G_S1SHA=
+[ -f "$PG/gk3boot-stage1.efi" ] && G_S1SHA=$(sha256sum "$PG/gk3boot-stage1.efi" | cut -d' ' -f1)
+echo "gk3boot (release): version $G_VER, gk3boot.efi $G_ESHA, gk3boot-stage1.efi ${G_S1SHA:-none}"
 
 if [ "$CACHE_REFRESH" = 1 ]; then
     # Started after the tree stage: crdroid-tree-fixes.py writes objects and indexes
@@ -491,79 +386,6 @@ if [ "$CACHE_REFRESH" = 1 ]; then
         > "$W/cache-upload.log" 2>&1 &
     CACHE_PID=$!
 fi
-
-# ---------------------------------------------------------------- kernel
-# Waited for only now: nothing above needs it.
-stage kernel
-if [ -n "$KERNEL_PID" ]; then
-    T0=$(date +%s)
-    if ! wait "$KERNEL_PID"; then
-        KMODE=failed
-        # The tails of the gaokun-android scripts' logs in it are not ASCII.
-        tail -n 40 "$W/kernel.log" | LC_ALL=C sed 's/[^[:print:][:space:]]/?/g'
-        die "kernel build failed (kernel-logs.tar.zst)"
-    fi
-    KMODE=built
-    grep -a -E '^(recipe: |== |rustc |bindgen |tree |config differs|config generated|[<>] CONFIG_|patch queue|WARNING|  [^ ]+\.patch$|compiler warnings|ReSukiSU |BakaSU |KERNEL_)' "$W/kernel.log"
-    echo "kernel: waited $(( $(date +%s) - T0 )) s"
-    K_REL=$(sed -n 's/^KERNEL_RELEASE=//p' "$W/kernel.log")
-    K_SRC=$(sed -n 's/^KERNEL_SOURCE=//p' "$W/kernel.log")
-    K_DIFF=$(sed -n 's/^KERNEL_CONFIG_DIFF=//p' "$W/kernel.log")
-    K_FUZZ=$(sed -n 's/^KERNEL_PATCH_FUZZ=//p' "$W/kernel.log")
-fi
-PB=$SRC/device/huawei/gaokun3/prebuilt-boot
-DTBS=("$PB"/dtb/*.dtb)
-[ "${#DTBS[@]}" -eq 1 ] && [ -f "${DTBS[0]}" ] || die "expected exactly one DTB in $PB/dtb"
-if [ "$KMODE" = built ]; then
-    cp "$W/kernel/vmlinuz.efi" "$PB/vmlinuz.efi"
-    cp "$W/kernel/gaokun3.dtb" "${DTBS[0]}"
-fi
-K_VSHA=$(sha256sum "$PB/vmlinuz.efi" | cut -d' ' -f1)
-K_DSHA=$(sha256sum "${DTBS[0]}" | cut -d' ' -f1)
-echo "kernel ($KMODE): vmlinuz.efi $K_VSHA, $(basename "${DTBS[0]}") $K_DSHA"
-
-# ---------------------------------------------------------------- gk3boot
-stage gk3boot
-PG=$SRC/device/huawei/gaokun3/prebuilt-gk3boot
-if [ "$GMODE" = release ]; then
-    # fetch-gk3boot.py also checks that the lock and the manifest pin the same commit.
-    python3 -I "$PS/fetch-gk3boot.py" "$PG" || { GMODE=fetch-failed; die "cannot fetch the pinned gk3boot release"; }
-elif [ "$GMODE" = building ]; then
-    T0=$(date +%s)
-    # The job is usually done by now; it may also still be waiting for a runner.
-    until gcloud storage cp -q "$GK3B_URL/gk3boot.tar" "$W/gk3boot.tar" 2>/dev/null; do
-        if gcloud storage cp -q "$GK3B_URL/failed-$RUN.log" "$W/gk3boot.log" 2>/dev/null; then
-            GMODE=failed
-            # The script's own messages are Chinese; this log stays ASCII (the full
-            # log is uploaded as gk3boot.log).
-            tail -n 40 "$W/gk3boot.log" | LC_ALL=C sed 's/[^[:print:][:space:]]/?/g'
-            die "gk3boot build failed in the workflow's arm64 job (gk3boot.log)"
-        fi
-        if [ $(( $(date +%s) - T0 )) -ge 2400 ]; then
-            GMODE=failed
-            die "no gk3boot.tar from the workflow's arm64 job after 40 min"
-        fi
-        sleep 15 & wait $!
-    done
-    mkdir -p "$W/gk3boot"
-    tar -xf "$W/gk3boot.tar" -C "$W/gk3boot" --no-same-owner \
-        gk3boot.efi fastboot.img version commit gk3boot.log || { GMODE=failed; die "cannot unpack gk3boot.tar"; }
-    cp "$W/gk3boot/gk3boot.log" "$W/gk3boot.log"
-    [ "$(cat "$W/gk3boot/commit")" = "$COMMIT" ] || { GMODE=failed; die "gk3boot.tar was built from another commit"; }
-    GMODE=built
-    echo "gk3boot: waited $(( $(date +%s) - T0 )) s"
-    mkdir -p "$PG"
-    cp "$W/gk3boot/gk3boot.efi" "$W/gk3boot/fastboot.img" "$W/gk3boot/version" "$PG/"
-fi
-G_VER=$(head -n 1 "$PG/version" | tr -d '\r\n')
-G_ESHA=$(sha256sum "$PG/gk3boot.efi" | cut -d' ' -f1)
-# gk3boot 0.5.0 on embeds the executor in gk3boot.efi (the boot image's second section): no fastboot.img
-G_FSHA=
-[ -f "$PG/fastboot.img" ] && G_FSHA=$(sha256sum "$PG/fastboot.img" | cut -d' ' -f1)
-echo "gk3boot ($GMODE): version $G_VER, gk3boot.efi $G_ESHA, fastboot.img ${G_FSHA:-none (embedded in gk3boot.efi)}"
-VD=
-[ -d "$SRC/vendor/huawei/gaokun3/proprietary" ] && VD=$SRC/vendor/huawei/gaokun3
-bash /opt/gk3/check-set.sh "$SRC/device/huawei/gaokun3" "$G" $VD || die "prebuilts check failed"
 
 # ---------------------------------------------------------------- ccache
 if [ -n "$CC_RESTORE_PID" ]; then

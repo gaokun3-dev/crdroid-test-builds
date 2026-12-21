@@ -4,23 +4,20 @@
 #
 #   repo-cache.sh restore <gs://prefix> <src dir> <work dir>
 #       exit 0: restored; 2: no cache in GCS; 1: failed (the caller removes .repo)
-#       Writes <work dir>/repo-cache.state: KIND=sharded|single, AGE=<seconds>.
+#       Writes <work dir>/repo-cache.state: AGE=<seconds>.
 #   repo-cache.sh upload <gs://prefix> <src dir> <work dir>
 #
 # Layout under <prefix> (gs://<cache bucket>/repo):
 #   CURRENT                  "<set> <shards>"; written only after every shard of <set> is in place
 #   <set>/shard-NN.tar.zst   set = set-YYYYmmddHHMMSS-<host> (UTC); each shard holds whole git directories
-#   dot-repo.tar.zst         the earlier single-object cache: restored while there is no CURRENT
 # An upload never deletes the three newest sets, nor the set it replaces
 # (another VM may be restoring it right now); other sets go once they are older
-# than KEEP_SECS. The single object goes once a sharded set has been CURRENT
-# before. When the previous CURRENT cannot be read, nothing is deleted.
+# than KEEP_SECS. When the previous CURRENT cannot be read, nothing is deleted.
 # Output is plain ASCII.
 
 set -euo pipefail
 CMD=${1:?restore|upload}; P=${2:?gs prefix}; SRC=${3:?src dir}; D=${4:?work dir}
 SHARDS=${GK3_REPO_SHARDS:-8}
-SINGLE=$P/dot-repo.tar.zst
 # Other sets are deleted only after this long, so a set another VM is still
 # uploading is never touched. Must exceed the VM lifetime (GK3C_MAX_RUN, 6 h).
 KEEP_SECS=$((7 * 3600))
@@ -60,13 +57,7 @@ restore() {
         for p in "${pids[@]}"; do wait "$p" || bad=1; done
         for i in $(seq 0 $((n - 1))); do tail -n 3 "$D/repo-restore-$i.log"; done
         [ "$bad" = 0 ] || return 1
-        printf 'KIND=sharded\nAGE=%s\n' "$age" > "$D/repo-cache.state"
-        return 0
-    fi
-    if age=$(age_of "$SINGLE"); then
-        echo "repo cache: $SINGLE (single object), age $((age / 3600)) h"
-        gcloud storage cat "$SINGLE" | zstd -dc | tar -x -C "$SRC" || return 1
-        printf 'KIND=single\nAGE=%s\n' "$age" > "$D/repo-cache.state"
+        printf 'AGE=%s\n' "$age" > "$D/repo-cache.state"
         return 0
     fi
     return 2
@@ -156,15 +147,12 @@ PY
         return 1
     fi
     # Clean up: keep the new set and the one it replaced; delete other sets old
-    # enough that no VM can still be uploading them, and the single-object cache
-    # once a sharded set had already been CURRENT (VMs started since then
-    # restore shards, not the single object).
+    # enough that no VM can still be uploading them.
     if [ "$old_ok" != 1 ]; then
         echo "repo cache: previous CURRENT unknown; no cleanup this time"
         return 0
     fi
     oldset=${old%% *}
-    [ -n "$oldset" ] && gcloud storage rm -q "$SINGLE" >/dev/null 2>&1 && echo "repo cache: deleted $SINGLE"
     now=$(date -u +%s)
     keep3=$(gcloud storage ls "$P/" 2>/dev/null | sed -n 's#.*/\(set-[0-9]\{14\}[^/]*\)/$#\1#p' | sort | tail -n 3 | tr '\n' ' ' || true)
     gcloud storage ls "$P/" 2>/dev/null | sed -n 's#.*/\(set-[0-9]\{14\}[^/]*\)/$#\1#p' | while read -r f; do
