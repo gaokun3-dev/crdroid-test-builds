@@ -415,6 +415,7 @@ if [ "$USE_CC" = 1 ]; then
     ccache -z > /dev/null
     ccache -p | grep -E ' (cache_dir|max_size|compression|direct_mode|temporary_dir) = '
 fi
+if has candidate; then export GK3_VERSION="${GK3_VER:?missing candidate version}"; fi
 # shellcheck disable=SC1091
 source build/envsetup.sh > /dev/null
 lunch lineage_gaokun3-cp2a-userdebug || die "lunch failed"
@@ -471,7 +472,34 @@ cp "$ZIP" "$OUT/boot.img" "$ART/"
 [ -f "$OUT/gaokun3.json" ] && cp "$OUT/gaokun3.json" "$ART/"
 cp "$OUT/system/build.prop" "$ART/system-build.prop"
 cp "$OUT/vendor/build.prop" "$ART/vendor-build.prop"
-cp "$W/crdroid-manifest.xml" "$ART/"
+if has candidate; then
+    stage candidate
+    # release.sh normally deletes the dry-run directory on exit. Keep that
+    # directory on the ephemeral SSD without changing any release checks.
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+    export GK3_REPO="$G" GK3_KTREE="$W/kernel/linux" TMPDIR="$W" ANDROID_BUILD_TOP="$SRC"
+    export GK3_CANDIDATE_DIR="$W/candidate"
+    mkdir "$GK3_CANDIDATE_DIR"
+    free=$(df -B1 --output=avail "$W" | tail -1)
+    need=$(( 2 * $(stat -c %s "$OUT/super.img") + $(stat -c %s "$ZIP") + 4 * 1024**3 ))
+    (( free >= need )) || die "insufficient SSD space for candidate"
+    sed 's/^S=$(mktemp -d); trap .* EXIT$/S=$GK3_CANDIDATE_DIR/' "$G/scripts/release.sh" > "$W/candidate.sh"
+    grep -Fxq 'S=$GK3_CANDIDATE_DIR' "$W/candidate.sh" || die "unknown release staging layout"
+    bash "$W/candidate.sh" --no-build --dry-run
+    (
+        cd "$GK3_CANDIDATE_DIR"
+        sha256sum -c install-artifacts.sha256
+        zstd -t super.img.zst
+        mv install-artifacts.sha256 kernel-source.txt kernel-config.txt kernel-patches.tar.gz crdroid-manifest.xml "$ART/"
+        if (( $(stat -c %s super.img.zst) >= 2147483648 )); then
+            split -b 1900M -d super.img.zst "$ART/super.img.zst.part-"
+        else
+            mv super.img.zst "$ART/"
+        fi
+    )
+else
+    cp "$W/crdroid-manifest.xml" "$ART/"
+fi
 ( cd "$ART" && sha256sum -- * > "$STATE/SHA256SUMS" && cp "$STATE/SHA256SUMS" SHA256SUMS )
 ls -l "$ART"
 
