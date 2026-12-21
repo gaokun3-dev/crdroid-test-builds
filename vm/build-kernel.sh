@@ -20,7 +20,9 @@
 #      GCC_PLUGINS off, then scripts/kernel-config-android.sh, whose
 #      assertions must pass.
 #
-# Both use kernel.org gcc (TOOLCHAIN_URL, checked against TOOLCHAIN_SHA256).
+# Both use kernel.org gcc (TOOLCHAIN_URL, with optional TOOLCHAIN_FALLBACK_URL
+# or automatic mirrors.edge.kernel.org <-> cdn.kernel.org fallback, checked
+# against TOOLCHAIN_SHA256).
 #
 #   build-kernel.sh <recipe dir> <gaokun-android checkout> <work dir>
 #
@@ -51,6 +53,15 @@ val() { sed -n "s/^$1=//p" "$R/recipe.env" | head -n 1; }
 LINUX_URL=$(val LINUX_URL); LINUX_TAG=$(val LINUX_TAG); LINUX_COMMIT=$(val LINUX_COMMIT)
 BASE_TREE=$(val BASE_TREE)
 TC_URL=$(val TOOLCHAIN_URL); TC_SHA=$(val TOOLCHAIN_SHA256); TC_BIN=$(val TOOLCHAIN_BIN)
+TC_URLS=("$TC_URL")
+TC_FALLBACK=$(val TOOLCHAIN_FALLBACK_URL)
+if [ -n "$TC_FALLBACK" ]; then
+    TC_URLS+=("$TC_FALLBACK")
+elif [[ "$TC_URL" == https://mirrors.edge.kernel.org/* ]]; then
+    TC_URLS+=("https://cdn.kernel.org/${TC_URL#https://mirrors.edge.kernel.org/}")
+elif [[ "$TC_URL" == https://cdn.kernel.org/* ]]; then
+    TC_URLS+=("https://mirrors.edge.kernel.org/${TC_URL#https://cdn.kernel.org/}")
+fi
 NEED=(TC_URL TC_SHA TC_BIN)
 [ "$RECIPE" = queue ] && NEED+=(LINUX_URL LINUX_TAG LINUX_COMMIT BASE_TREE)
 for v in "${NEED[@]}"; do
@@ -71,9 +82,23 @@ clone_linux() {
     git -c advice.detachedHead=false clone -q --depth 1 --branch "$LINUX_TAG" "$LINUX_URL" "$T"
 }
 
+fetch_toolchain() {
+    local u
+    for u in "${TC_URLS[@]}"; do
+        rm -f "$K/toolchain.tar.xz"
+        if curl -fsSL --connect-timeout 30 --speed-time 30 --speed-limit 10240 --max-time 600 \
+            "$u" -o "$K/toolchain.tar.xz" \
+            && echo "$TC_SHA  $K/toolchain.tar.xz" | sha256sum -c --quiet; then
+            return 0
+        fi
+        rm -f "$K/toolchain.tar.xz"
+        echo "toolchain fetch failed: $u"
+    done
+    return 1
+}
+
 echo "== toolchain"
-retry curl -fsSL "$TC_URL" -o "$K/toolchain.tar.xz"
-echo "$TC_SHA  $K/toolchain.tar.xz" | sha256sum -c --quiet
+retry fetch_toolchain
 tar -xf "$K/toolchain.tar.xz" -C "$K"
 export PATH="$K/$TC_BIN:$PATH"
 aarch64-linux-gcc --version | head -n 1
